@@ -1,0 +1,60 @@
+{
+  "categories": [
+    "core_mechanics",
+    "character_creation",
+    "classes",
+    "combat",
+    "spells_magic",
+    "monsters",
+    "treasure_magic_items",
+    "dungeon_exploration",
+    "wilderness_travel",
+    "hirelings_henchmen",
+    "strongholds_economy",
+    "campaign_dm_advice",
+    "tables_charts",
+    "illustrations",
+    "glossary"
+  ],
+  "metanyms": {
+    "armor_class": ["AC", "A.C.", "Armor Class", "To Hit A.C. 0", "THAC0", "attack matrix", "defense"],
+    "hit_dice": ["HD", "Hit Dice", "HP", "h.p.", "hit points", "monster level"],
+    "experience_points": ["XP", "X.P.", "x.p.", "experience points", "exp"],
+    "currency_gold": ["gp", "g.p.", "gold pieces", "gold", "cost", "price", "salary", "pay", "grant", "expenditure"],
+    "currency_silver": ["sp", "s.p.", "silver pieces"],
+    "currency_copper": ["cp", "c.p.", "copper pieces"],
+    "time_turn": ["turn", "10 minutes", "dungeon turn", "round", "segment", "r.", "h.", "d."],
+    "dice_roll": ["d%", "percentile", "d20", "d12", "d10", "d8", "d6", "d4", "2d6", "dice score", "random roll"],
+    "saving_throw": ["save", "saving throw", "save versus poison", "save vs", "magic resistance"],
+    "hirelings_sages": ["hireling", "expert hireling", "sage", "scribe", "spy", "weapon maker", "steward", "castellan", "ship crew", "ship master", "henchman", "henchmen", "follower", "retainer", "mercenary"],
+    "combat_actions": ["initiative", "surprise", "melee", "missile", "damage", "attacks per round", "morale", "turning undead"],
+    "dungeon_features": ["secret door", "trap", "wandering monster", "trick", "mapping", "torches", "lantern", "encumbrance"],
+    "cross_reference": ["q.v.", "see below", "see above", "table", "chart", "appendix", "Players Handbook", "Monster Manual"]
+  },
+  "category_keywords": {
+    "hirelings_henchmen": ["hireling", "henchman", "henchmen", "sage", "scribe", "spy", "steward", "castellan", "follower", "mercenary", "weapon maker", "ship crew", "ship master", "loyalty"],
+    "monsters": ["monster", "hydra", "dragon", "hell hound", "hobgoblin", "hippogriff", "undead", "hit dice", "special attacks", "special defenses", "breath weapon"],
+    "combat": ["armor class", "to hit", "a.c.", "damage", "attack", "initiative", "surprise", "turning undead", "morale", "melee", "missile"],
+    "dungeon_exploration": ["dungeon", "corridor", "secret door", "trap", "wandering monster", "torch", "lantern", "mapping", "water room", "chamber", "trick"],
+    "wilderness_travel": ["wilderness", "waterborne", "vessel", "ship", "galley", "hex", "terrain", "weather"],
+    "classes": ["fighter", "cleric", "magic-user", "thief", "assassin", "ranger", "paladin", "druid", "monk", "illusionist", "bard", "multi-class"],
+    "spells_magic": ["spell", "magic", "potion", "scroll", "wand", "artifact", "psionic"],
+    "treasure_magic_items": ["treasure", "magic item", "opal", "gem", "hoard", "artifact"],
+    "strongholds_economy": ["stronghold", "castle", "keep", "g.p.", "gold", "salary", "cost", "expenditure", "grant"],
+    "core_mechanics": ["dice", "turn", "round", "segment", "probability", "saving throw", "alignment"],
+    "campaign_dm_advice": ["dungeon master", "referee", "campaign", "afterword", "spirit of the game", "introduction", "milieu"],
+    "glossary": ["glossary", "q.v.", "experience points", "vis-a-vis", "viz."]
+  },
+  "theme_keywords": {
+    "npc_social_loyalty": ["loyalty", "morale", "obedience", "henchman", "henchmen", "hireling", "charisma", "reaction", "persuasion", "spy", "bribe", "desert"],
+    "resource_economy": ["gold", "g.p.", "s.p.", "c.p.", "cost", "salary", "pay", "grant", "expenses", "treasure", "gem", "encumbrance", "equipment", "taxes"],
+    "combat_tactics": ["combat", "attack", "armor class", "a.c.", "initiative", "surprise", "melee", "missile", "damage", "hit points", "weapon", "saving throw", "morale"],
+    "magic_adjudication": ["spell", "cleric", "magic-user", "illusionist", "druid", "glyph", "scroll", "potion", "wand", "dispel", "magic resistance", "artifact", "psionic"],
+    "dungeon_crawling": ["dungeon", "corridor", "room", "door", "secret door", "trap", "stairs", "torch", "lantern", "turn", "wandering monster", "trick", "mapping"],
+    "wilderness_survival": ["wilderness", "outdoor", "terrain", "weather", "ship", "waterborne", "aerial", "hex", "travel", "food", "water"],
+    "character_progression": ["experience", "x.p.", "level", "training", "ability", "aging", "disease", "death", "resurrection", "follower", "class"],
+    "procedural_generation": ["random", "table", "chart", "dice", "d%", "2d6", "percentile", "encounter", "subtable", "appendix", "generate"],
+    "worldbuilding": ["campaign", "stronghold", "castle", "keep", "town", "city", "deity", "alignment", "plane", "cosmology", "milieu"],
+    "visual_spatial": ["map", "diagram", "flowchart", "grid", "illustration", "floorplan", "rune", "glyph", "scale"]
+  }
+}

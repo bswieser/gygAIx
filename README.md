@@ -1,45 +1,73 @@
 # gygAIx
-Building a virtual dungeon master. The project name is an homage to Gary Gygax, widely known as the progenator of the table top RPG "Dungeons and Dragons", substituting the 'a' for 'AI' for obvious comedic value.
 
-## ⚠️ Repository Status: Conceptual Framework
-**Please note: This repository contains Experiments, Examples, and Notes. It will NOT result in a fully buildable, plug-and-play repository.** This project is a collection of architectural blueprints, pipeline strategies, and code snippets designed to explore the creation of a fully autonomous AI Dungeon Master. 
+Building a local, autonomous AI Dungeon Master that learns and adjudicates tabletop RPG rules directly from published manuals — refusing to hallucinate mechanics or blend lore across unsupported systems.
 
-## 📖 Project Overview
-Project GygAIx (DM-Graph) aims to build a local, autonomous AI Dungeon Master that accurately simulates a tabletop RPG experience by reading, understanding, and enforcing rules exactly as written in published manuals. It moves beyond generic AI chatbots by refusing to hallucinate game mechanics or blend lore from unsupported systems. 
+*(The project name is an homage to Gary Gygax, substituting the `a` for `AI`.)*
 
-The system relies on a dual-engine architecture:
-1.  **Document Ingestion & Extraction Engine:** Converts raw PDFs of rulebooks into a queryable Semantic Knowledge Graph.
-2.  **AI DM Runtime:** A multi-agent framework orchestrated by a Finite State Machine (FSM) that uses the ingested graph to run the game, resolve mechanics, and generate narrative.
+---
 
-## 🗂️ Repository Structure
-Because this is an active research and development space, the repository is organized into the following areas:
+## Dual-Engine Architecture
 
-*   **`/Experiments`**: Isolated tests for computer vision and Layout parsing (e.g., using Qwen-VL and Docling to extract bounding boxes, handle multi-column layouts, and perform text/image classification).
-*   **`/Examples`**: Sample JSON schemas for the Knowledge Graph representation, "Augmented Markdown" outputs, and mock Standard Operating Procedures (SOPs) that the AI generates to learn game rules.
-*   **`/Notes`**: System design documents, architecture reviews, OCR pipeline strategies, and prompt engineering strategies for LLM routing (Gemma 3, Llama 3). 
+1. **Engine 1 — Document Ingestion Studio & Semantic Rules Graph *(Implemented & Runnable)*:**
+   Converts scanned PDF manuals into clean, flowing Markdown + cropped visual assets (`.webp`) + Graphviz DOT diagrams + FSM/cell-grid maps + structured Markdown/JSON tables, then indexes intent-level semantic chunks into a **768-d vector + FTS5 + NetworkX Knowledge Graph** (`knowledge/dnd_rules.db`).
+2. **Engine 2 — AI DM Runtime *(Roadmap)*:**
+   A multi-agent Finite State Machine (`SCENE_PHASE -> INTENT_EXTRACTION -> MECHANICS_RESOLUTION -> STATE_UPDATE -> NARRATIVE_GENERATION`) backed by Engine 1's rules graph and dynamic tool registry.
 
-## 🏗️ Core Architecture Concepts
+---
 
-### 1. Multi-Stage Document Pipeline
-We utilize a multi-prompt, multi-model pipeline to decouple visual layout parsing from cognitive structuring:
-*   **Phase 1 (Visual Triage):** Qwen-VL acts as the "eyes," identifying bounding boxes for text, tables, and images.
-*   **Phase 2 (Semantic Graphing):** Gemma/Llama 3 rationalizes the layout into a structural reading order.
-*   **Phase 3 (High-Fidelity Extraction):** Text is cleaned via OCR correction prompts, and images are passed back to local Vision-Language models to generate descriptive captions.
+## Engine 1 Highlights (`src/`, `server.py`, `tools/studio.html`)
 
-### 2. The Semantic Knowledge Graph (The "DM Brain")
-RPG manuals are parsed into nodes (Tools, Processes, Entities, Themes) and edges (IS_A, HAS_A, CALCULATES). The content is dynamically classified into *Lore*, *Mechanics*, or actionable *Processes*. This graph operates locally via NetworkX and allows the AI to perform GraphRAG (Retrieval-Augmented Generation) without exceeding context windows.
+- **Hybrid Adaptive XY-Cut + Slime Mold Layout Engine ([src/layout_engine.py](src/layout_engine.py)):**
+  Fast (~125 ms/page) Python geometry engine with L/U/O scanner-border peeling, safe non-inverted dark-map handling, anisotropic `0°`/`90°` rotated landscape table detection, light-grey shaded table separation, and borderless table column re-aggregation.
+- **Book Pre-Read Engine ([src/prereader.py](src/prereader.py)):**
+  Scans front Table of Contents, back Glossary, and back Index *before* linear reading to build `book_map.json` (chapters, piecewise `pdf_page ↔ printed_page` anchors, per-page Index topic hints, seed glossary, and authentic `see` / `See also` metanyms).
+- **Divide-and-Conquer Small-VLM Cursor ([src/book_cursor.py](src/book_cursor.py)):**
+  - Strict split-host Ollama routing: heavy VLMs (`richardyoung/olmocr2:7b-q8`, `gemma4:latest`) on a LAN GPU host with **`think: false`** token discipline and a global `1400px` image safety cap; lightweight 768-d embeddings (`nomic-embed-text:latest`) on `127.0.0.1:11434`.
+  - Section/ruling-line slicing + geometric indentation detection (Options A1+A2), header-pinned tall table slicing, Smart Visual Encoders (`artwork` / `diagram → Graphviz DOT` / `map → 3-pass FSM + Recursive Quadtree depth ≤ 2`), and optional text-only **Post-OCR Markdown Polish** with numeric/length/asset fidelity guards.
+- **Clean 768-d Vectors + Taxonomy Knowledge Graph ([src/semantic_index.py](src/semantic_index.py)):**
+  High-contrast 768-d dense vectors (`Title + Section + Intent + Metanyms + Content`) cleanly separated from typed Knowledge Graph taxonomy edges (`IN_CATEGORY`, `HAS_THEME`, `INDEXED_UNDER`, `CROSS_BOOK_REF`, `REFERENCES`, `SEE_ALSO`) + Reciprocal Rank Fusion (RRF) with FTS5 BM25.
+- **Ingestion Studio Web UI ([server.py](server.py) + [tools/studio.html](tools/studio.html)):**
+  Interactive dark-mode workbench on `http://localhost:8765` featuring book & chapter runners, per-book **Reference Corpus** selection, interactive canvas editing (`+ New Box`, `Multi-Select`, `Merge`, `Delete`, `Drag-to-Move`, 8 resize handles), deduplicated FIFO Re-Decode Queue + per-page locks, `Polish MD` / `Revert Raw`, 1-click `✓ Verify`, and live 768-d Rule Search.
 
-### 3. FSM & Dynamic Tool Registry
-The actual gameplay loop is handled by a LangGraph Finite State Machine. The AI processes intents through a strict loop: `SCENE_PHASE` -> `INTENT_EXTRACTION` -> `MECHANICS_RESOLUTION` -> `STATE_UPDATE` -> `NARRATIVE_GENERATION`. To bypass token limits, the AI relies on a Semantic Tool Registry, using vector search to only load the Python tools (like `roll_dice` or `query_table`) it needs at that exact moment.
+---
 
-## ⚖️ License & Legal Framework (READ BEFORE USE)
-This repository is governed by **The Wieser "Cover Your Butt But Keep It Collaborative" License Agreement (C) B. Wieser 2026**. 
+## Quick Start (BYOB — Bring Your Own Books)
 
-By accessing or using the materials in this repository, you agree to the following terms:
+```bash
+# 1. Install dependencies
+pip install -r requirements.txt
 
-*   **Non-Commercial Use:** The "Non-Proprietary Assets" (connective tissue, structural code, and frameworks posted here) are free to study and build upon for personal, educational, and research projects only.
-*   **Proprietary Assets:** High-value algorithms, specific prompt engineering, and core component logic developed by the author are withheld and remain proprietary intellectual property.
-*   **"Bring Your Own Books" (BYOB):** This tool is designed to interact with copyrighted third-party assets (like published RPG manuals). **It operates under the strict assumption that you legally own the material you are processing.** The AI acts as an authorized proxy for you to format-shift and index your own property.
-*   **No Model Training:** We do not train foundational AI models on copyrighted expressions. The tool merely reads the material for temporary analytical context to perform tasks on your behalf.
-*   **Transformative Output:** The synthesized works generated by the pipelines—including mathematical models, knowledge graphs, vector embeddings, and AI summaries—are novel data structures, not reproductions of the copyrighted originals. 
-*   **Limitation of Liability:** You use this repository at your own risk. The author assumes no liability for copyright infringement resulting from your use of this framework.
+# 2. Place your legally owned PDF manuals in books/ (gitignored)
+#    e.g., books/dmg.pdf, books/ph.pdf
+
+# 3. Launch Ingestion Studio Web UI
+python server.py
+# Open http://localhost:8765
+
+# Or run from CLI:
+python -m src.prereader books/dmg.pdf
+python -m src.ingest books/dmg.pdf --pages 34-37
+python -m src.ingest --query "how much does a sage cost per day"
+
+# 4. Run Automated Regression Tests
+python -m unittest discover -s tests -v
+```
+
+---
+
+## Repository Structure
+
+* **`src/`** — Core Engine 1 pipeline (`pdf_loader.py`, `layout_engine.py`, `prereader.py`, `book_cursor.py`, `semantic_index.py`, `metanyms.json`, `ingest.py`).
+* **`server.py` & `tools/studio.html`** — FastAPI backend & zero-CDN Ingestion Studio web interface.
+* **`tests/`** — Copyright-free unit & API regression suite (+ opt-in local BYOB golden page tests).
+* **`docs/`** — Engineering [SPEC.md](docs/SPEC.md) (including ADRs & parallelization roadmap), [MANUAL.md](docs/MANUAL.md), and [VERSION_HISTORY.md](docs/VERSION_HISTORY.md).
+* **`Experiments/`** — Preserved historical research prototypes (`docling`, `layout_parser`, `mold`, `rescale`, `xycut`, `semantic_graph_visualizer.htm`).
+
+---
+
+## License & Legal Framework (READ BEFORE USE)
+
+This repository is governed by **The Wieser "Cover Your Butt But Keep It Collaborative" License Agreement (C) B. Wieser 2026** (see [license.md](license.md)).
+
+* **"Bring Your Own Books" (BYOB):** This repository contains **zero copyrighted book PDFs, scans, decoded text, or indexed rule databases** (all strictly excluded via `.gitignore`). It operates under the strict assumption that you legally own any material you process locally.
+* **No Model Training:** Foundational models are never trained on copyrighted text; local inference is used purely for temporary analytical formatting and indexing on your own hardware.

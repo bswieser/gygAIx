@@ -1,0 +1,1637 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>D&D Book Ingestion Studio</title>
+<style>
+  :root {
+    --bg: #0b0f19;
+    --panel: #111827;
+    --panel2: #0f172a;
+    --border: #1f2937;
+    --text: #e5e7eb;
+    --muted: #9ca3af;
+    --accent: #6366f1;
+    --accent-hover: #4f46e5;
+    --ok: #10b981;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --cyan: #06b6d4;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    background: var(--bg); color: var(--text);
+    height: 100vh; display: flex; flex-direction: column; overflow: hidden; font-size: 13px;
+  }
+  header {
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 8px 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    justify-content: space-between; flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; color: #fff; }
+  .pill {
+    font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border);
+    background: var(--panel2); color: var(--muted); display: inline-flex; align-items: center; gap: 5px;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--danger); display: inline-block; }
+  .dot.on { background: var(--ok); }
+  .dot.busy { background: var(--warn); animation: pulse 1s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.3} }
+
+  .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  select, input[type=text], input[type=number] {
+    background: var(--panel2); color: var(--text); border: 1px solid #374151;
+    border-radius: 6px; padding: 5px 8px; font-size: 12px; outline: none;
+  }
+  select:focus, input:focus { border-color: var(--accent); }
+  button {
+    background: #1f2937; color: var(--text); border: 1px solid #374151;
+    border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: background 0.15s;
+  }
+  button:hover:not(:disabled) { background: #374151; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  button.ok { background: #065f46; border-color: #059669; color: #ecfdf5; }
+  button.ok:hover:not(:disabled) { background: #047857; }
+  button.warn { background: #78350f; border-color: #d97706; color: #fef3c7; }
+  button.danger { background: #7f1d1d; border-color: #dc2626; color: #fee2e2; }
+  button.active-mode { background: #0e7490; border-color: #06b6d4; color: #fff; }
+
+  .job-bar {
+    background: #0d1323; border-bottom: 1px solid var(--border);
+    padding: 5px 14px; display: flex; align-items: center; gap: 12px; font-size: 11px; flex-shrink: 0;
+  }
+  .progress-wrap { width: 180px; height: 7px; background: #1f2937; border-radius: 99px; overflow: hidden; }
+  .progress-fill { height: 100%; background: var(--accent); width: 0%; transition: width .25s; }
+  .job-log-line { flex: 1; font-family: Consolas, monospace; color: #93c5fd; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .workspace {
+    flex: 1; display: grid; grid-template-columns: 220px 1fr 1fr; min-height: 0; overflow: hidden;
+  }
+  .pane { display: flex; flex-direction: column; min-height: 0; overflow: hidden; border-right: 1px solid var(--border); }
+  .pane:last-child { border-right: none; }
+  .pane-head {
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 7px 10px; display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-shrink: 0;
+  }
+  .pane-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #a5b4fc; }
+
+  /* Left Page List */
+  .filter-bar { padding: 6px; display: flex; gap: 4px; flex-wrap: wrap; border-bottom: 1px solid var(--border); background: var(--panel2); }
+  .filter-btn { padding: 2px 6px; font-size: 10px; border-radius: 4px; }
+  .filter-btn.sel { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .page-list { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 3px; }
+  .page-item {
+    display: flex; align-items: center; justify-content: space-between; padding: 5px 7px;
+    border-radius: 5px; cursor: pointer; border: 1px solid transparent; background: #0f172a; font-size: 11px;
+  }
+  .page-item:hover { border-color: #374151; }
+  .page-item.sel { background: #1e1b4b; border-color: var(--accent); color: #fff; }
+  .badges { display: flex; gap: 3px; align-items: center; }
+  .tag { font-size: 9px; padding: 1px 4px; border-radius: 3px; font-family: Consolas, monospace; font-weight: 700; }
+  .tag.raw { background: #1f2937; color: #9ca3af; }
+  .tag.laid_out { background: #1e3a8a; color: #93c5fd; }
+  .tag.decoded { background: #064e3b; color: #6ee7b7; }
+  .tag.rot { background: #78350f; color: #fcd34d; }
+  .tag.tbl { background: #451a03; color: #fb923c; }
+  .tag.art { background: #14532d; color: #86efac; }
+  .tag.ver { background: #065f46; color: #a7f3d0; }
+  .tag.flg { background: #7f1d1d; color: #fca5a5; }
+
+  /* Center Interactive Canvas */
+  .canvas-toolbar {
+    background: var(--panel2); border-bottom: 1px solid var(--border);
+    padding: 6px 10px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex-shrink: 0;
+  }
+  .canvas-wrap {
+    flex: 1; overflow: auto; background: #050811; display: flex; justify-content: center; align-items: flex-start;
+    padding: 12px; position: relative;
+  }
+  #pageCanvas { background: #fff; box-shadow: 0 12px 32px rgba(0,0,0,.6); cursor: crosshair; max-width: 100%; height: auto; }
+  .block-inspector {
+    background: var(--panel); border-top: 1px solid var(--border);
+    padding: 8px 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0; font-size: 12px;
+  }
+
+  /* Right Pane: Markdown & Editor */
+  .tabs { display: flex; gap: 2px; background: var(--panel2); padding: 4px 8px 0; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .tab {
+    padding: 6px 12px; font-size: 11px; font-weight: 600; color: var(--muted); cursor: pointer;
+    border-bottom: 2px solid transparent; background: transparent; border-top: none; border-left: none; border-right: none; border-radius: 0;
+  }
+  .tab.sel { color: #fff; border-bottom-color: var(--accent); }
+  .tab-body { flex: 1; overflow-y: auto; padding: 14px; display: none; }
+  .tab-body.sel { display: block; }
+
+  /* Rendered Markdown styling */
+  .md-view { line-height: 1.55; color: #e5e7eb; font-size: 13px; }
+  .md-view h2 { font-size: 16px; color: #a5b4fc; border-bottom: 1px solid var(--border); padding-bottom: 4px; margin: 12px 0 8px; }
+  .md-view h3 { font-size: 14px; color: #c4b5fd; margin: 12px 0 6px; }
+  .md-view p { margin-bottom: 10px; }
+  .md-view blockquote { border-left: 3px solid var(--accent); padding: 4px 10px; background: #111827; color: #cbd5e1; margin: 8px 0; }
+  .md-view table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 11.5px; }
+  .md-view th, .md-view td { border: 1px solid #374151; padding: 4px 6px; text-align: left; }
+  .md-view th { background: #1e293b; color: #fcd34d; }
+  .md-view img { max-width: 100%; border: 1px solid #374151; border-radius: 6px; margin: 8px 0; background: #fff; }
+  .md-raw { width: 100%; height: 100%; min-height: 450px; background: #090d16; color: #cbd5e1; border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-family: Consolas, monospace; font-size: 12px; resize: vertical; }
+
+  /* Block editor cards */
+  .blk-card {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; margin-bottom: 10px;
+  }
+  .blk-card.sel { border-color: #ec4899; box-shadow: 0 0 0 1px #ec4899; }
+  .blk-card-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 11px; }
+  .blk-card textarea {
+    width: 100%; min-height: 70px; background: #070b14; color: #f3f4f6;
+    border: 1px solid #1f2937; border-radius: 5px; padding: 6px 8px;
+    font-family: Consolas, monospace; font-size: 11.5px; resize: vertical;
+  }
+
+  /* Search & Map/Glossary cards */
+  .search-hit { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 8px; }
+  .search-hit-head { display: flex; justify-content: space-between; margin-bottom: 4px; font-weight: 700; color: #93c5fd; }
+  .search-meta { font-size: 11px; color: var(--muted); margin-bottom: 6px; font-family: Consolas, monospace; }
+  .chapter-row {
+    display: flex; justify-content: space-between; align-items: center; padding: 5px 8px;
+    border-radius: 5px; border: 1px solid var(--border); background: var(--panel2); margin-bottom: 4px;
+    cursor: pointer; font-size: 11.5px;
+  }
+  .chapter-row:hover { border-color: var(--accent); background: #1e1b4b; }
+  .hint-chip {
+    display: inline-block; font-size: 10.5px; padding: 2px 7px; border-radius: 999px;
+    background: #1e293b; border: 1px solid #334155; color: #93c5fd; margin: 2px 4px 2px 0;
+  }
+  .gloss-row {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 8px; margin-bottom: 5px; font-size: 12px; line-height: 1.45;
+  }
+
+  .log-drawer {
+    position: fixed; bottom: 0; right: 16px; width: 520px; max-height: 280px;
+    background: #090d16; border: 1px solid #374151; border-bottom: none; border-radius: 8px 8px 0 0;
+    display: none; flex-direction: column; z-index: 50; box-shadow: 0 -8px 24px rgba(0,0,0,.6);
+  }
+  .log-drawer.open { display: flex; }
+  .log-drawer pre { flex: 1; overflow-y: auto; padding: 8px; font-family: Consolas, monospace; font-size: 11px; color: #cbd5e1; white-space: pre-wrap; }
+
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.68); display: none;
+    align-items: center; justify-content: center; z-index: 100;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    background: var(--panel); border: 1px solid #374151; border-radius: 10px;
+    width: 460px; max-width: 92vw; padding: 16px 18px; box-shadow: 0 20px 50px rgba(0,0,0,.7);
+  }
+  .corpus-opt {
+    display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--panel2); margin-bottom: 6px; cursor: pointer;
+  }
+  .corpus-opt:hover { border-color: var(--accent); }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span>D&amp;D Book Ingestion Studio</span>
+    <span class="pill" id="ollamaPill"><span class="dot" id="ollamaDot"></span><span id="ollamaLabel">Ollama...</span></span>
+    <span class="pill" id="embedPill"><span class="dot" id="embedDot"></span><span id="embedLabel">768-d...</span></span>
+  </div>
+
+  <div class="controls">
+    <select id="bookSelect" title="Select rulebook PDF"></select>
+    <button id="btnRefCorpus" title="Choose previously ingested books whose glossary & metanyms assist OCR on this book">Ref Corpus (0)</button>
+    <button id="btnPreRead" title="Pre-read TOC, Glossary, Index & piecewise page offsets once per book">Pre-Read Map</button>
+    <select id="chapterSelect" style="max-width:190px;" title="Jump to & select a chapter from book_map.json">
+      <option value="">Chapter (run Pre-Read)...</option>
+    </select>
+    <input type="text" id="rangeInput" placeholder="Pages e.g. 34-40" style="width:115px" title="Page range or comma list">
+    <label style="font-size:11px;display:inline-flex;align-items:center;gap:3px;color:var(--muted);" title="Re-decode pages even if cached JSON already exists">
+      <input type="checkbox" id="chkForceRange"> Force
+    </label>
+    <label style="font-size:11px;display:inline-flex;align-items:center;gap:3px;color:var(--muted);" title="Run fast text-only Markdown normalization after decoding each page">
+      <input type="checkbox" id="chkAutoPolish"> Auto-Polish
+    </label>
+    <button id="btnLayoutSweep" title="Run fast geometry layout sweep on selected range or whole book">Layout Sweep</button>
+    <button id="btnDecodeRange" class="primary" title="Decode range with Ollama BookCursor">Decode Range</button>
+    <button id="btnAutoRun" class="ok" title="Auto-run full book sequentially (resumable)">Auto-Run Book</button>
+    <button id="btnStopJob" class="danger" disabled>Stop</button>
+    <button id="btnRebuild" class="warn" title="Assemble book.md and rebuild 768-d semantic vector index">Rebuild Index</button>
+  </div>
+</header>
+
+<div class="job-bar">
+  <span id="jobBadge" style="font-weight:700;color:#9ca3af;">IDLE</span>
+  <div class="progress-wrap"><div class="progress-fill" id="jobProgress"></div></div>
+  <span id="jobCounter" style="font-family:Consolas,monospace;color:#cbd5e1;">0/0</span>
+  <div class="job-log-line" id="jobLatestLog">Ready. Select a book &amp; page to inspect, edit, or auto-run.</div>
+  <button id="btnToggleLogs" style="padding:2px 7px;font-size:10px;">Logs</button>
+</div>
+
+<div class="workspace">
+  <!-- LEFT: Page Navigator -->
+  <div class="pane">
+    <div class="pane-head">
+      <span class="pane-title">Pages (<span id="pageCountLbl">0</span>)</span>
+      <div style="display:flex;gap:3px;">
+        <button id="btnPrevPage" style="padding:2px 6px;" title="Previous page ([)">&lsaquo;</button>
+        <button id="btnNextPage" style="padding:2px 6px;" title="Next page (])">&rsaquo;</button>
+      </div>
+    </div>
+    <div class="filter-bar" id="filterBar">
+      <button class="filter-btn sel" data-f="all">All</button>
+      <button class="filter-btn" data-f="decoded">Decoded</button>
+      <button class="filter-btn" data-f="flagged">Flagged</button>
+      <button class="filter-btn" data-f="verified">Verified</button>
+      <button class="filter-btn" data-f="rot">90&deg;</button>
+      <button class="filter-btn" data-f="tables">Tables</button>
+      <button class="filter-btn" data-f="art">Art</button>
+    </div>
+    <div class="page-list" id="pageList"></div>
+  </div>
+
+  <!-- CENTER: Interactive Layout Canvas -->
+  <div class="pane">
+    <div class="pane-head">
+      <span class="pane-title" id="canvasTitle">Page View</span>
+      <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+        <button id="btnDrawMode" title="Drag on page image to draw a new bounding box (+ New Box)">+ New Box</button>
+        <button id="btnMultiSelect" title="Click multiple boxes to merge or bulk-delete (or hold Shift/Ctrl)">Multi-Select</button>
+        <button id="btnMergeSelected" disabled title="Select 2+ boxes to merge them">Merge (0)</button>
+        <button id="btnDeleteSelected" class="danger" disabled title="Delete selected box(es) [Delete / Backspace]">Delete (0)</button>
+        <button id="btnSaveLayoutTop" class="ok" disabled title="Save box edits to layout JSON">Save Layout</button>
+        <button id="btnRotToggle" title="Toggle 0° / 90° CW table orientation and re-run layout">Force 0&deg;/90&deg;</button>
+        <button id="btnRerunLayout" title="Reset page layout from Hybrid Engine">Reset Layout</button>
+      </div>
+    </div>
+    <div class="canvas-toolbar">
+      <label style="font-size:11px;display:flex;align-items:center;gap:4px;">
+        <input type="checkbox" id="chkShowBoxes" checked> Boxes
+      </label>
+      <label style="font-size:11px;display:flex;align-items:center;gap:4px;">
+        <input type="checkbox" id="chkPreviewRot"> Preview Rotated
+      </label>
+      <span id="pageTypeBadge" class="tag laid_out">—</span>
+      <span id="canvasModeHint" style="margin-left:auto;font-size:11px;color:var(--muted);">Click box to move/resize &bull; Shift/Ctrl+Click or Multi-Select to merge &bull; Del to delete</span>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="pageCanvas"></canvas>
+    </div>
+    <div class="block-inspector" id="blockInspector">
+      <span style="color:var(--muted);">Click any bounding box on the page to re-tag its role, change order, merge, delete, or re-OCR just that block.</span>
+    </div>
+  </div>
+
+  <!-- RIGHT: Decoded Markdown, Block Editor, & 768-d Search -->
+  <div class="pane">
+    <div class="pane-head">
+      <div style="display:flex;align-items:center;gap:6px;">
+        <span class="pane-title">Result</span>
+        <label style="font-size:11px;color:var(--muted);">Printed p.#
+          <input type="number" id="printedPageInput" style="width:62px;padding:2px 5px;">
+        </label>
+        <select id="reviewStatusSelect" style="padding:3px 6px;font-size:11px;">
+          <option value="unreviewed">Unreviewed</option>
+          <option value="verified">Verified &#10003;</option>
+          <option value="flagged">Needs Fix &#9888;</option>
+        </select>
+      </div>
+      <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+        <span id="polishBadge" class="tag decoded" style="display:none;">POLISHED</span>
+        <button id="btnDecodePage" class="primary" title="Force re-OCR entire current page with Ollama">Decode Page</button>
+        <button id="btnPolishPage" title="Fast text-only LLM pass to normalize headings, TOC lists, & table alignment (with safety guards)">Polish MD</button>
+        <button id="btnRevertPolish" style="display:none;" title="Revert to raw per-block assembled Markdown">Revert Raw</button>
+        <button id="btnQuickVerify" class="ok" title="Mark page as Verified ✓ immediately (Shortcut: V)">&#10003; Verify</button>
+        <button id="btnSaveAll" title="Save text edits & layout">Save Edits</button>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab sel" data-tab="rendered">Rendered MD</button>
+      <button class="tab" data-tab="blocks">Block Editor</button>
+      <button class="tab" data-tab="raw">Raw MD</button>
+      <button class="tab" data-tab="map">Map &amp; Glossary</button>
+      <button class="tab" data-tab="search">768-d Rule Search</button>
+    </div>
+
+    <div class="tab-body sel" id="tab-rendered">
+      <div class="md-view" id="mdRendered"><p style="color:var(--muted);">Click <b>Decode Page</b> to transcribe this page with Ollama.</p></div>
+    </div>
+
+    <div class="tab-body" id="tab-blocks">
+      <div id="blockEditorList"></div>
+    </div>
+
+    <div class="tab-body" id="tab-raw">
+      <textarea class="md-raw" id="mdRaw" readonly></textarea>
+    </div>
+
+    <div class="tab-body" id="tab-map">
+      <div style="margin-bottom:12px;">
+        <div class="pane-title" style="margin-bottom:6px;">Current Page Index Hints</div>
+        <div id="pageHintsBox"><span style="color:var(--muted);">Run <b>Pre-Read Map</b> to populate per-page Index topic hints.</span></div>
+      </div>
+      <div style="margin-bottom:14px;">
+        <div class="pane-title" style="margin-bottom:6px;">Table of Contents Chapters (<span id="chapterCountLbl">0</span>)</div>
+        <div id="chapterListBox" style="max-height:220px;overflow-y:auto;"></div>
+      </div>
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span class="pane-title">Live Glossary (<span id="glossaryCountLbl">0</span>)</span>
+          <input type="text" id="glossaryFilter" placeholder="Filter terms..." style="width:160px;padding:3px 7px;">
+        </div>
+        <div id="glossaryListBox" style="max-height:280px;overflow-y:auto;"></div>
+      </div>
+    </div>
+
+    <div class="tab-body" id="tab-search">
+      <div style="display:flex;gap:6px;margin-bottom:10px;">
+        <input type="text" id="searchInput" placeholder="Ask the rules KB (e.g. 'how much does a sage cost per day?')" style="flex:1;">
+        <button id="btnSearch" class="primary">Search 768-d</button>
+      </div>
+      <div id="searchResults"><p style="color:var(--muted);">Search indexed rules, tables, glossary terms, and metanyms.</p></div>
+    </div>
+  </div>
+</div>
+
+<div class="log-drawer" id="logDrawer">
+  <div class="pane-head">
+    <span class="pane-title">Live Ingestion Console</span>
+    <button onclick="document.getElementById('logDrawer').classList.remove('open')" style="padding:2px 6px;font-size:10px;">Close</button>
+  </div>
+  <pre id="logPre"></pre>
+</div>
+
+<div class="modal-backdrop" id="corpusModal">
+  <div class="modal-card">
+    <div style="font-size:15px;font-weight:700;color:#fff;margin-bottom:6px;">Select Reference Corpus to Assist Ingestion</div>
+    <p id="corpusModalDesc" style="font-size:12px;color:var(--muted);line-height:1.45;margin-bottom:12px;">
+      Choose previously read books whose Glossary terms and Index metanyms should guide OCR and prevent hallucinations on this book.
+    </p>
+    <div id="corpusCheckList" style="max-height:240px;overflow-y:auto;margin-bottom:12px;"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button id="btnCorpusSkip">None / Fresh System</button>
+      <button id="btnCorpusSave" class="primary">Apply Reference Corpus</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const ROLE_COLORS = {
+  paragraph: "#3b82f6",
+  header: "#a855f7",
+  table: "#f59e0b",
+  illustration: "#10b981",
+  diagram: "#14b8a6",
+  map: "#84cc16",
+  caption: "#06b6d4",
+  footnote: "#ec4899",
+  note_or_legend: "#ec4899",
+  running_header: "#64748b",
+  page_number: "#64748b",
+  noise: "#ef4444"
+};
+const ALL_ROLES = ["paragraph","header","table","illustration","diagram","map","caption","footnote","note_or_legend","running_header","page_number","noise"];
+
+let state = {
+  books: [],
+  bookId: null,
+  pages: [],
+  bookMap: null,         // book_map.json
+  glossary: {},          // live glossary.json
+  filter: "all",
+  currentPage: 1,
+  pageData: null,        // {layout, decoded, markdown, review}
+  pageImg: null,
+  selectedIds: new Set(),
+  drawMode: false,
+  multiSelectMode: false,
+  dragStart: null,
+  dragCur: null,
+  resize: null,          // { blk, handle, startPt, origBbox }
+  moveDrag: null,        // { blk, startPt, origBbox, moved }
+  dirtyLayout: false,
+  lastJobRunning: false,
+  decodeQueue: [],       // FIFO queue of { bookId, page, blockId } (blockId=null for full page)
+  decodeActive: null,    // Currently running queue item
+};
+
+const canvas = document.getElementById("pageCanvas");
+const ctx = canvas.getContext("2d");
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, opts);
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`${res.status}: ${txt}`);
+  }
+  return res.json();
+}
+
+// ============================================================
+// Init & Status Polling
+// ============================================================
+async function init() {
+  await refreshStatus();
+  const data = await api("/api/books");
+  state.books = data.books;
+  const sel = document.getElementById("bookSelect");
+  sel.innerHTML = "";
+  for (const b of state.books) {
+    const opt = document.createElement("option");
+    opt.value = b.book_id;
+    opt.textContent = `${b.filename} (${b.decoded}/${b.total_pages} decoded)`;
+    sel.appendChild(opt);
+  }
+  if (state.books.length > 0) {
+    // Prefer dmg if present
+    const def = state.books.find(b => b.book_id === "dmg") || state.books[0];
+    sel.value = def.book_id;
+    await selectBook(def.book_id);
+  }
+  setInterval(refreshStatus, 2500);
+}
+
+async function refreshStatus() {
+  try {
+    const s = await api("/api/status");
+    const oDot = document.getElementById("ollamaDot");
+    const oLbl = document.getElementById("ollamaLabel");
+    oDot.className = "dot " + (s.ollama_online ? "on" : "");
+    const vlmHost = (s.vlm_url || s.ollama_url || "").replace(/^https?:\/\//, "").split(":")[0];
+    oLbl.textContent = s.ollama_online ? `VLM: ${vlmHost} (think=off)` : "VLM Offline";
+
+    const eDot = document.getElementById("embedDot");
+    const eLbl = document.getElementById("embedLabel");
+    eDot.className = "dot " + (s.embedder_online ? "on" : "");
+    const embHost = (s.embedder_url || "localhost").replace(/^https?:\/\//, "").split(":")[0];
+    eLbl.textContent = s.embedder_online ? `Embed: ${embHost} (768-d)` : "Embed Offline";
+
+    const j = s.job;
+    const pct = j.total > 0 ? Math.round((j.completed / j.total) * 100) : 0;
+    document.getElementById("jobProgress").style.width = `${pct}%`;
+    document.getElementById("jobCounter").textContent = `${j.completed}/${j.total}`;
+    document.getElementById("jobBadge").textContent = j.running ? `RUNNING: ${j.mode} (p-${j.current_page || "?"})` : (j.error ? "ERROR" : "IDLE");
+    document.getElementById("jobBadge").style.color = j.running ? "#fbbf24" : (j.error ? "#f87171" : "#9ca3af");
+    document.getElementById("btnStopJob").disabled = !j.running;
+    document.getElementById("btnPreRead").disabled = j.running;
+    document.getElementById("btnLayoutSweep").disabled = j.running;
+    document.getElementById("btnDecodeRange").disabled = j.running;
+    document.getElementById("btnAutoRun").disabled = j.running;
+
+    if (j.logs && j.logs.length > 0) {
+      if (!state.decodeActive) {
+        document.getElementById("jobLatestLog").textContent = j.logs[j.logs.length - 1];
+      }
+      const lp = document.getElementById("logPre");
+      lp.textContent = j.logs.join("\n");
+      lp.scrollTop = lp.scrollHeight;
+    }
+
+    // Auto-refresh page list & book map when a background job completes or progresses
+    if (state.lastJobRunning && !j.running && state.bookId) {
+      await loadBookMapAndGlossary(state.bookId);
+      await loadBookPages(state.bookId);
+      await loadPage(state.currentPage);
+    } else if (j.running && state.bookId && j.book_id === state.bookId) {
+      await loadBookPages(state.bookId);
+    }
+    state.lastJobRunning = j.running;
+  } catch (e) {
+    console.warn(e);
+  }
+}
+
+async function selectBook(bookId) {
+  state.bookId = bookId;
+  await Promise.all([loadBookPages(bookId), loadBookMapAndGlossary(bookId), loadCorpusRefs(bookId, true)]);
+  // Jump to first decoded page if available, otherwise page 1
+  const firstDecoded = state.pages.find(p => p.status === "decoded");
+  await loadPage(firstDecoded ? firstDecoded.pdf_page : 1);
+}
+
+async function loadCorpusRefs(bookId, autoPromptIfNew = false) {
+  try {
+    const info = await api(`/api/books/${bookId}/corpus`);
+    state.corpusInfo = info;
+    const n = (info.reference_books || []).length;
+    const btn = document.getElementById("btnRefCorpus");
+    btn.textContent = n > 0 ? `Ref Corpus (${n}: ${info.reference_books.join(",")})` : "Ref Corpus (0)";
+    btn.classList.toggle("active-mode", n > 0);
+
+    // Prompt once on a brand-new book with 0 decoded pages when other ingested books exist!
+    const bookMeta = state.books.find(b => b.book_id === bookId);
+    if (
+      autoPromptIfNew &&
+      bookMeta &&
+      bookMeta.decoded === 0 &&
+      !info.configured &&
+      (info.available_books || []).length > 0
+    ) {
+      openCorpusModal();
+    }
+  } catch (e) {
+    console.warn("Corpus refs load failed:", e);
+  }
+}
+
+function openCorpusModal() {
+  const info = state.corpusInfo || { reference_books: [], available_books: [] };
+  const list = document.getElementById("corpusCheckList");
+  document.getElementById("corpusModalDesc").innerHTML =
+    `Starting <b>${esc((state.bookId || "").toUpperCase())}</b>? Choose previously read books whose Glossary vocabulary and Index metanyms should assist OCR &amp; tagging on this manual:`;
+  list.innerHTML = "";
+  if (!info.available_books || info.available_books.length === 0) {
+    list.innerHTML = `<p style="color:var(--muted);font-size:12px;">No other books have a Pre-Read Map or Glossary yet.</p>`;
+  } else {
+    const selSet = new Set(info.reference_books || []);
+    for (const ab of info.available_books) {
+      const lbl = document.createElement("label");
+      lbl.className = "corpus-opt";
+      lbl.innerHTML = `
+        <input type="checkbox" value="${esc(ab.book_id)}" ${selSet.has(ab.book_id) ? "checked" : ""}>
+        <div>
+          <div style="font-weight:700;color:#fff;">${esc(ab.book_id.toUpperCase())}</div>
+          <div style="font-size:11px;color:var(--muted);">${ab.glossary_terms} glossary terms &bull; ${ab.metanyms} metanyms &bull; ${ab.chapters} chapters</div>
+        </div>
+      `;
+      list.appendChild(lbl);
+    }
+  }
+  document.getElementById("corpusModal").classList.add("open");
+}
+
+async function saveCorpusModal(selectedBooks) {
+  await api(`/api/books/${state.bookId}/corpus`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reference_books: selectedBooks, configured: true }),
+  });
+  document.getElementById("corpusModal").classList.remove("open");
+  await loadCorpusRefs(state.bookId, false);
+  document.getElementById("jobLatestLog").textContent =
+    selectedBooks.length
+      ? `Reference Corpus for ${state.bookId.toUpperCase()}: using ${selectedBooks.join(", ").toUpperCase()} glossary & metanyms.`
+      : `Reference Corpus for ${state.bookId.toUpperCase()}: none (fresh system).`;
+}
+
+async function loadBookMapAndGlossary(bookId) {
+  try {
+    const [bm, gl] = await Promise.all([
+      api(`/api/books/${bookId}/map`),
+      api(`/api/books/${bookId}/glossary`),
+    ]);
+    state.bookMap = bm;
+    state.glossary = gl.glossary || {};
+    renderChapterControls();
+    renderGlossaryList();
+    renderPageHints();
+  } catch (e) {
+    console.warn("Map/Glossary load failed:", e);
+  }
+}
+
+function renderChapterControls() {
+  const sel = document.getElementById("chapterSelect");
+  const listBox = document.getElementById("chapterListBox");
+  const chapters = state.bookMap?.chapters || [];
+  document.getElementById("chapterCountLbl").textContent = chapters.length;
+
+  sel.innerHTML = "";
+  const defOpt = document.createElement("option");
+  defOpt.value = "";
+  defOpt.textContent = chapters.length ? `Chapters (${chapters.length})...` : "Chapter (run Pre-Read)...";
+  sel.appendChild(defOpt);
+
+  listBox.innerHTML = "";
+  if (chapters.length === 0) {
+    listBox.innerHTML = `<p style="color:var(--muted);font-size:11.5px;">No TOC parsed yet. Click <b>Pre-Read Map</b> in the top bar.</p>`;
+    return;
+  }
+
+  chapters.forEach((ch, idx) => {
+    const opt = document.createElement("option");
+    opt.value = String(idx);
+    opt.textContent = `${ch.title} (p.${ch.printed_start}-${ch.printed_end})`;
+    sel.appendChild(opt);
+
+    const row = document.createElement("div");
+    row.className = "chapter-row";
+    row.innerHTML = `<span><b>${esc(ch.title)}</b></span><span style="color:var(--muted);font-family:Consolas,monospace;">bk ${ch.printed_start}-${ch.printed_end} (pdf ${ch.pdf_start}-${ch.pdf_end})</span>`;
+    row.onclick = () => selectChapterByIndex(idx);
+    listBox.appendChild(row);
+  });
+}
+
+function selectChapterByIndex(idx) {
+  const ch = (state.bookMap?.chapters || [])[idx];
+  if (!ch) return;
+  document.getElementById("chapterSelect").value = String(idx);
+  document.getElementById("rangeInput").value = `${ch.pdf_start}-${ch.pdf_end}`;
+  loadPage(ch.pdf_start);
+}
+
+function renderPageHints() {
+  const box = document.getElementById("pageHintsBox");
+  if (!state.bookMap?.exists) {
+    box.innerHTML = `<span style="color:var(--muted);font-size:11.5px;">Run <b>Pre-Read Map</b> to populate Index topic hints &amp; piecewise page offsets.</span>`;
+    return;
+  }
+  const printed = state.pageData?.decoded?.printed_page || estimatePrintedPage(state.currentPage);
+  const topics = (state.bookMap.page_topics || {})[String(printed)] || [];
+  const tocHits = (state.bookMap.toc_by_page || {})[String(printed)] || [];
+  const all = [...new Set([...tocHits, ...topics])];
+  if (all.length === 0) {
+    box.innerHTML = `<span style="color:var(--muted);font-size:11.5px;">No Index/TOC entries mapped to printed p.${printed}.</span>`;
+    return;
+  }
+  box.innerHTML = `<div style="margin-bottom:4px;font-size:11px;color:#9ca3af;">Printed p.<b>${printed}</b> hints injected into OCR cursor:</div>`
+    + all.map(t => `<span class="hint-chip">${esc(t)}</span>`).join("");
+}
+
+function estimatePrintedPage(pdfPage) {
+  const anchors = state.bookMap?.page_anchors || [];
+  if (anchors.length > 0) {
+    let best = anchors[0];
+    for (const a of anchors) {
+      if (a.pdf_page <= pdfPage) best = a; else break;
+    }
+    return pdfPage + (best.printed_page - best.pdf_page);
+  }
+  return pdfPage + (state.bookMap?.page_offset || 0);
+}
+
+function renderGlossaryList() {
+  const box = document.getElementById("glossaryListBox");
+  const filterTxt = (document.getElementById("glossaryFilter")?.value || "").trim().toLowerCase();
+  const entries = Object.entries(state.glossary || {})
+    .filter(([k, v]) => !filterTxt || k.toLowerCase().includes(filterTxt) || String(v).toLowerCase().includes(filterTxt))
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  document.getElementById("glossaryCountLbl").textContent = entries.length;
+  if (entries.length === 0) {
+    box.innerHTML = `<p style="color:var(--muted);font-size:11.5px;">No glossary entries matching filter.</p>`;
+    return;
+  }
+  box.innerHTML = entries.slice(0, 150).map(([term, defn]) =>
+    `<div class="gloss-row"><b style="color:#a5b4fc;">${esc(term)}</b> &mdash; ${esc(String(defn))}</div>`
+  ).join("");
+}
+
+async function loadBookPages(bookId) {
+  const data = await api(`/api/books/${bookId}/pages`);
+  state.pages = data.pages;
+  document.getElementById("pageCountLbl").textContent = data.total_pages;
+  renderPageList();
+}
+
+function renderPageList() {
+  const el = document.getElementById("pageList");
+  el.innerHTML = "";
+  const filtered = state.pages.filter(p => {
+    if (state.filter === "decoded") return p.status === "decoded";
+    if (state.filter === "flagged") return p.review_status === "flagged";
+    if (state.filter === "verified") return p.review_status === "verified";
+    if (state.filter === "rot") return p.rot_deg === 90;
+    if (state.filter === "tables") return p.has_tables;
+    if (state.filter === "art") return p.has_art;
+    return true;
+  });
+
+  for (const p of filtered) {
+    const row = document.createElement("div");
+    row.className = "page-item" + (p.pdf_page === state.currentPage ? " sel" : "");
+    const pLabel = p.printed_page ? `p-${p.pdf_page} (bk ${p.printed_page})` : `p-${p.pdf_page}`;
+    let tags = `<span class="tag ${p.status}">${p.status === "decoded" ? "OCR" : p.status === "laid_out" ? "LAY" : "RAW"}</span>`;
+    if (p.rot_deg === 90) tags += `<span class="tag rot">90&deg;</span>`;
+    if (p.has_tables) tags += `<span class="tag tbl">TBL</span>`;
+    if (p.has_art) tags += `<span class="tag art">ART</span>`;
+    if (p.review_status === "verified") tags += `<span class="tag ver">&#10003;</span>`;
+    if (p.review_status === "flagged") tags += `<span class="tag flg">!</span>`;
+    row.innerHTML = `<span>${pLabel}</span><span class="badges">${tags}</span>`;
+    row.onclick = () => loadPage(p.pdf_page);
+    el.appendChild(row);
+  }
+}
+
+// ============================================================
+// Load Single Page + Canvas Rendering
+// ============================================================
+async function loadPage(pnum) {
+  if (state.dirtyLayout && state.pageData && state.bookId && pnum !== state.currentPage) {
+    // Auto-save dirty layout edits before switching pages so edits (e.g. p-22) are never silently lost!
+    await saveLayoutEdits();
+  }
+  state.currentPage = pnum;
+  state.selectedIds.clear();
+  state.dirtyLayout = false;
+  renderPageList();
+  document.getElementById("canvasTitle").textContent = `${state.bookId.toUpperCase()} / p-${pnum} (loading...)`;
+
+  const data = await api(`/api/books/${state.bookId}/page/${pnum}`);
+  state.pageData = data;
+  const meta = data.layout.page_metadata;
+  document.getElementById("canvasTitle").textContent = `${state.bookId.toUpperCase()} / p-${pnum} (${meta.source_width}x${meta.source_height})`;
+  const ptb = document.getElementById("pageTypeBadge");
+  ptb.textContent = `${meta.page_type} | rot=${meta.body_rotation_deg}°`;
+  ptb.className = "tag " + (meta.body_rotation_deg === 90 ? "rot" : "laid_out");
+
+  document.getElementById("printedPageInput").value = data.decoded?.printed_page ?? "";
+  document.getElementById("reviewStatusSelect").value = data.review?.status || "unreviewed";
+
+  // Load page image
+  const rotPreview = document.getElementById("chkPreviewRot").checked && meta.body_rotation_deg === 90;
+  const img = new Image();
+  img.onload = () => {
+    state.pageImg = img;
+    canvas.width = meta.source_width;
+    canvas.height = meta.source_height;
+    drawCanvas();
+  };
+  img.src = `/api/books/${state.bookId}/page/${pnum}/image?rotated=${rotPreview}&t=${Date.now()}`;
+
+  renderInspector();
+  renderRightPane();
+  renderPageHints();
+}
+
+const HANDLE_CURSORS = {
+  nw: "nwse-resize", se: "nwse-resize",
+  ne: "nesw-resize", sw: "nesw-resize",
+  n: "ns-resize", s: "ns-resize",
+  e: "ew-resize", w: "ew-resize",
+};
+
+function getBoxHandles(bbox) {
+  const [x1, y1, x2, y2] = bbox;
+  const mx = Math.round((x1 + x2) / 2);
+  const my = Math.round((y1 + y2) / 2);
+  return [
+    { name: "nw", x: x1, y: y1 },
+    { name: "n",  x: mx, y: y1 },
+    { name: "ne", x: x2, y: y1 },
+    { name: "e",  x: x2, y: my },
+    { name: "se", x: x2, y: y2 },
+    { name: "s",  x: mx, y: y2 },
+    { name: "sw", x: x1, y: y2 },
+    { name: "w",  x: x1, y: my },
+  ];
+}
+
+function hitTestHandle(pt) {
+  if (state.drawMode || state.selectedIds.size !== 1 || !state.pageData) return null;
+  const selId = Array.from(state.selectedIds)[0];
+  const blk = (state.pageData.layout.blocks || []).find(b => b.id === selId);
+  if (!blk) return null;
+  const tol = 10;
+  for (const h of getBoxHandles(blk.bbox)) {
+    if (Math.abs(pt.x - h.x) <= tol && Math.abs(pt.y - h.y) <= tol) {
+      return { blk, handle: h.name };
+    }
+  }
+  return null;
+}
+
+function drawCanvas() {
+  if (!state.pageImg || !state.pageData) return;
+  const meta = state.pageData.layout.page_metadata;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(state.pageImg, 0, 0, canvas.width, canvas.height);
+
+  if (!document.getElementById("chkShowBoxes").checked) return;
+
+  const blocks = state.pageData.layout.blocks || [];
+  let singleSelBlk = null;
+  for (const b of blocks) {
+    const [x1, y1, x2, y2] = b.bbox;
+    const col = ROLE_COLORS[b.role] || "#94a3b8";
+    const isSel = state.selectedIds.has(b.id);
+    if (isSel && state.selectedIds.size === 1) singleSelBlk = b;
+
+    ctx.fillStyle = isSel ? "rgba(236, 72, 153, 0.22)" : col + "22";
+    ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+
+    ctx.strokeStyle = isSel ? "#ec4899" : col;
+    ctx.lineWidth = isSel ? 3.5 : (b.role === "table" || b.role === "illustration" ? 2.5 : 1.8);
+    if (b.role === "noise") ctx.setLineDash([5, 4]); else ctx.setLineDash([]);
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    ctx.setLineDash([]);
+
+    const label = b.reading_order != null ? `#${b.reading_order} ${b.role}` : b.role;
+    ctx.font = "bold 12px Consolas, monospace";
+    const tw = ctx.measureText(label).width;
+    const ly = Math.max(16, y1 + 14);
+    ctx.fillStyle = isSel ? "#ec4899" : col;
+    ctx.fillRect(x1, ly - 13, tw + 8, 16);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(label, x1 + 4, ly - 1);
+  }
+
+  // Draw 8 draggable resize handles (corners + edge midpoints) on single selected box
+  if (singleSelBlk && !state.drawMode) {
+    const hs = 9;
+    for (const h of getBoxHandles(singleSelBlk.bbox)) {
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#ec4899";
+      ctx.lineWidth = 2;
+      ctx.fillRect(h.x - hs / 2, h.y - hs / 2, hs, hs);
+      ctx.strokeRect(h.x - hs / 2, h.y - hs / 2, hs, hs);
+    }
+  }
+
+  // Active drag-to-draw box preview
+  if (state.drawMode && state.dragStart && state.dragCur) {
+    const x = Math.min(state.dragStart.x, state.dragCur.x);
+    const y = Math.min(state.dragStart.y, state.dragCur.y);
+    const w = Math.abs(state.dragCur.x - state.dragStart.x);
+    const h = Math.abs(state.dragCur.y - state.dragStart.y);
+    ctx.strokeStyle = "#22d3ee";
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(x, y, w, h);
+    ctx.fillStyle = "rgba(34,211,238,0.15)";
+    ctx.fillRect(x, y, w, h);
+    ctx.setLineDash([]);
+  }
+}
+
+function canvasCoords(ev) {
+  const r = canvas.getBoundingClientRect();
+  return {
+    x: Math.round((ev.clientX - r.left) * (canvas.width / r.width)),
+    y: Math.round((ev.clientY - r.top) * (canvas.height / r.height)),
+  };
+}
+
+canvas.addEventListener("mousedown", (ev) => {
+  if (!state.pageData) return;
+  const pt = canvasCoords(ev);
+  if (state.drawMode) {
+    state.dragStart = pt;
+    state.dragCur = pt;
+    return;
+  }
+
+  // Check if user grabbed one of the 8 resize handles first
+  const hitH = hitTestHandle(pt);
+  if (hitH) {
+    state.resize = { blk: hitH.blk, handle: hitH.handle, startPt: pt, origBbox: [...hitH.blk.bbox] };
+    return;
+  }
+
+  const blocks = state.pageData.layout.blocks || [];
+  // Pick smallest matching box so nested boxes are selectable
+  const hits = blocks
+    .filter(b => pt.x >= b.bbox[0] && pt.x <= b.bbox[2] && pt.y >= b.bbox[1] && pt.y <= b.bbox[3])
+    .sort((a, b) => ((a.bbox[2]-a.bbox[0])*(a.bbox[3]-a.bbox[1])) - ((b.bbox[2]-b.bbox[0])*(b.bbox[3]-b.bbox[1])));
+
+  const additive = ev.shiftKey || ev.ctrlKey || ev.metaKey || state.multiSelectMode;
+  if (hits.length > 0) {
+    const blk = hits[0];
+    const id = blk.id;
+    if (additive) {
+      if (state.selectedIds.has(id)) state.selectedIds.delete(id); else state.selectedIds.add(id);
+    } else {
+      state.selectedIds = new Set([id]);
+      // Allow dragging the interior of a single selected box to reposition it
+      state.moveDrag = { blk, startPt: pt, origBbox: [...blk.bbox], moved: false };
+    }
+  } else if (!additive) {
+    state.selectedIds.clear();
+  }
+  drawCanvas();
+  renderInspector();
+  highlightBlockCard();
+});
+
+canvas.addEventListener("mousemove", (ev) => {
+  if (!state.pageData) return;
+  const pt = canvasCoords(ev);
+  if (state.resize) {
+    const { blk, handle, origBbox } = state.resize;
+    let [x1, y1, x2, y2] = origBbox;
+    const cx = Math.max(0, Math.min(canvas.width, pt.x));
+    const cy = Math.max(0, Math.min(canvas.height, pt.y));
+    if (handle.includes("w")) x1 = Math.min(cx, x2 - 12);
+    if (handle.includes("e")) x2 = Math.max(cx, x1 + 12);
+    if (handle.includes("n")) y1 = Math.min(cy, y2 - 10);
+    if (handle.includes("s")) y2 = Math.max(cy, y1 + 10);
+    blk.bbox = [Math.round(x1), Math.round(y1), Math.round(x2), Math.round(y2)];
+    state.dirtyLayout = true;
+    drawCanvas();
+    return;
+  }
+  if (state.moveDrag) {
+    const { blk, startPt, origBbox } = state.moveDrag;
+    const dx = pt.x - startPt.x;
+    const dy = pt.y - startPt.y;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+      state.moveDrag.moved = true;
+      const bw = origBbox[2] - origBbox[0];
+      const bh = origBbox[3] - origBbox[1];
+      const nx1 = Math.max(0, Math.min(canvas.width - bw, origBbox[0] + dx));
+      const ny1 = Math.max(0, Math.min(canvas.height - bh, origBbox[1] + dy));
+      blk.bbox = [Math.round(nx1), Math.round(ny1), Math.round(nx1 + bw), Math.round(ny1 + bh)];
+      state.dirtyLayout = true;
+      canvas.style.cursor = "grabbing";
+      drawCanvas();
+    }
+    return;
+  }
+  if (state.drawMode && state.dragStart) {
+    state.dragCur = pt;
+    drawCanvas();
+    return;
+  }
+  const hitH = hitTestHandle(pt);
+  canvas.style.cursor = hitH ? HANDLE_CURSORS[hitH.handle] : (state.drawMode ? "crosshair" : "default");
+});
+
+window.addEventListener("mouseup", () => {
+  if (state.resize) {
+    state.resize = null;
+    drawCanvas();
+    renderInspector();
+    return;
+  }
+  if (state.moveDrag) {
+    const wasMoved = state.moveDrag.moved;
+    state.moveDrag = null;
+    canvas.style.cursor = state.drawMode ? "crosshair" : "default";
+    if (wasMoved) {
+      drawCanvas();
+      renderInspector();
+    }
+    return;
+  }
+  if (state.drawMode && state.dragStart && state.dragCur) {
+    const x1 = Math.max(0, Math.min(state.dragStart.x, state.dragCur.x));
+    const y1 = Math.max(0, Math.min(state.dragStart.y, state.dragCur.y));
+    const x2 = Math.min(canvas.width, Math.max(state.dragStart.x, state.dragCur.x));
+    const y2 = Math.min(canvas.height, Math.max(state.dragStart.y, state.dragCur.y));
+    state.dragStart = null;
+    state.dragCur = null;
+    if (x2 - x1 > 10 && y2 - y1 > 8) {
+      const blocks = state.pageData.layout.blocks;
+      const newId = `block_user_${Date.now() % 10000}`;
+      const maxOrd = Math.max(0, ...blocks.map(b => b.reading_order || 0));
+      blocks.push({
+        id: newId, role: "paragraph", bbox: [x1, y1, x2, y2],
+        reading_order: maxOrd + 1, orientation_deg: state.pageData.layout.page_metadata.body_rotation_deg || 0,
+        density_pct: 0, meta: {}
+      });
+      state.selectedIds = new Set([newId]);
+      state.dirtyLayout = true;
+      setDrawMode(false);
+    }
+    drawCanvas();
+    renderInspector();
+  }
+});
+
+// ============================================================
+// Block Inspector & Layout Mutations (Retag, Reorder, Merge, Delete, Re-OCR)
+// ============================================================
+function setDrawMode(on) {
+  state.drawMode = !!on;
+  if (state.drawMode) {
+    state.multiSelectMode = false;
+    document.getElementById("btnMultiSelect").classList.remove("active-mode");
+  }
+  document.getElementById("btnDrawMode").classList.toggle("active-mode", state.drawMode);
+  canvas.style.cursor = state.drawMode ? "crosshair" : "default";
+  const hint = document.getElementById("canvasModeHint");
+  if (state.drawMode) {
+    hint.innerHTML = `<b style="color:#22d3ee;">DRAW MODE: Drag anywhere on the page to create a new box (Esc to cancel)</b>`;
+  } else if (state.multiSelectMode) {
+    hint.innerHTML = `<b style="color:#a5b4fc;">MULTI-SELECT: Click 2+ boxes to Merge or Delete</b>`;
+  } else {
+    hint.innerHTML = `Click box to move/resize &bull; Shift/Ctrl+Click or Multi-Select to merge &bull; Del to delete`;
+  }
+}
+
+function renderInspector() {
+  const el = document.getElementById("blockInspector");
+  const mergeBtn = document.getElementById("btnMergeSelected");
+  const delBtn = document.getElementById("btnDeleteSelected");
+  const saveTopBtn = document.getElementById("btnSaveLayoutTop");
+  mergeBtn.textContent = `Merge (${state.selectedIds.size})`;
+  mergeBtn.disabled = state.selectedIds.size < 2;
+  delBtn.textContent = `Delete (${state.selectedIds.size})`;
+  delBtn.disabled = state.selectedIds.size < 1;
+  saveTopBtn.disabled = !state.dirtyLayout;
+
+  if (state.selectedIds.size === 0) {
+    el.innerHTML = state.dirtyLayout
+      ? `<span style="color:#fbbf24;">Unsaved layout edits!</span> <button class="ok" onclick="saveLayoutEdits()">Save Layout</button>`
+      : `<span style="color:var(--muted);">Click any box to move/resize/re-tag/delete. Use <b>+ New Box</b> to draw, or <b>Multi-Select</b> / Shift+Click 2+ boxes to merge.</span>`;
+    return;
+  }
+
+  if (state.selectedIds.size > 1) {
+    el.innerHTML = `<span><b>${state.selectedIds.size} boxes selected:</b></span>
+      <button class="primary" onclick="mergeSelectedBlocks('table')">Merge &rarr; Table</button>
+      <button onclick="mergeSelectedBlocks('paragraph')">Merge &rarr; Paragraph</button>
+      <button onclick="mergeSelectedBlocks('illustration')">Merge &rarr; Illustration</button>
+      <button onclick="mergeSelectedBlocks('diagram')">Merge &rarr; Diagram</button>
+      <button onclick="mergeSelectedBlocks('map')">Merge &rarr; Map</button>
+      <button class="danger" onclick="deleteSelectedBlock()">Delete Selected</button>`;
+    return;
+  }
+
+  const selId = Array.from(state.selectedIds)[0];
+  const blk = state.pageData.layout.blocks.find(b => b.id === selId);
+  if (!blk) return;
+
+  const opts = ALL_ROLES.map(r => `<option value="${r}" ${r === blk.role ? "selected" : ""}>${r}</option>`).join("");
+  el.innerHTML = `
+    <span style="font-family:Consolas,monospace;color:#f472b6;font-weight:700;">${blk.id}</span>
+    <label>Role: <select id="selBlockRole">${opts}</select></label>
+    <button onclick="shiftBlockOrder(-1)" title="Move earlier in reading order">&uarr; Order</button>
+    <button onclick="shiftBlockOrder(1)" title="Move later in reading order">&darr; Order</button>
+    <button class="primary" onclick="redecodeSelectedBlock()">Re-Decode Block</button>
+    <button class="danger" onclick="deleteSelectedBlock()">Delete</button>
+    ${state.dirtyLayout ? `<button class="ok" onclick="saveLayoutEdits()">Save Layout</button>` : ""}
+  `;
+  document.getElementById("selBlockRole").onchange = (e) => {
+    blk.role = e.target.value;
+    state.dirtyLayout = true;
+    drawCanvas();
+    renderInspector();
+  };
+}
+
+function shiftBlockOrder(delta) {
+  const selId = Array.from(state.selectedIds)[0];
+  const body = state.pageData.layout.blocks
+    .filter(b => !["running_header","page_number","noise"].includes(b.role))
+    .sort((a, b) => (a.reading_order || 9999) - (b.reading_order || 9999));
+  const idx = body.findIndex(b => b.id === selId);
+  const tgt = idx + delta;
+  if (idx < 0 || tgt < 0 || tgt >= body.length) return;
+  const tmp = body[idx].reading_order;
+  body[idx].reading_order = body[tgt].reading_order;
+  body[tgt].reading_order = tmp;
+  state.dirtyLayout = true;
+  drawCanvas();
+  renderInspector();
+}
+
+function deleteSelectedBlock() {
+  if (state.selectedIds.size === 0) return;
+  state.pageData.layout.blocks = state.pageData.layout.blocks.filter(b => !state.selectedIds.has(b.id));
+  state.selectedIds.clear();
+  state.dirtyLayout = true;
+  drawCanvas();
+  renderInspector();
+}
+
+function mergeSelectedBlocks(targetRole) {
+  const ids = state.selectedIds;
+  const toMerge = state.pageData.layout.blocks.filter(b => ids.has(b.id));
+  if (toMerge.length < 2) return;
+  const x1 = Math.min(...toMerge.map(b => b.bbox[0]));
+  const y1 = Math.min(...toMerge.map(b => b.bbox[1]));
+  const x2 = Math.max(...toMerge.map(b => b.bbox[2]));
+  const y2 = Math.max(...toMerge.map(b => b.bbox[3]));
+  const minOrd = Math.min(...toMerge.map(b => b.reading_order || 9999));
+  const merged = {
+    id: toMerge[0].id,
+    role: targetRole,
+    bbox: [x1, y1, x2, y2],
+    reading_order: minOrd === 9999 ? 1 : minOrd,
+    orientation_deg: toMerge[0].orientation_deg || 0,
+    density_pct: toMerge[0].density_pct || 0,
+    meta: { merged_count: toMerge.length }
+  };
+  state.pageData.layout.blocks = state.pageData.layout.blocks.filter(b => !ids.has(b.id));
+  state.pageData.layout.blocks.push(merged);
+  state.selectedIds = new Set([merged.id]);
+  state.dirtyLayout = true;
+  drawCanvas();
+  renderInspector();
+}
+
+async function saveLayoutEdits() {
+  const pnum = state.currentPage;
+  const printedVal = document.getElementById("printedPageInput").value;
+  const reviewStatus = document.getElementById("reviewStatusSelect").value;
+  const res = await api(`/api/books/${state.bookId}/page/${pnum}/layout`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      blocks: state.pageData.layout.blocks,
+      printed_page: printedVal ? parseInt(printedVal, 10) : null,
+      review_status: reviewStatus,
+    })
+  });
+  state.pageData.layout = res.layout;
+  if (res.decoded) state.pageData.decoded = res.decoded;
+  state.pageData.markdown = res.markdown;
+  state.dirtyLayout = false;
+  drawCanvas();
+  renderInspector();
+  renderRightPane();
+  await loadBookPages(state.bookId);
+}
+
+function updateQueueBanner() {
+  const lbl = document.getElementById("jobLatestLog");
+  const decBtn = document.getElementById("btnDecodePage");
+  if (state.decodeActive) {
+    const a = state.decodeActive;
+    const target = a.blockId ? `p-${a.page}:${a.blockId}` : `full p-${a.page}`;
+    const qNote = state.decodeQueue.length > 0 ? ` (+${state.decodeQueue.length} queued)` : "";
+    lbl.textContent = `Re-decoding ${target}${qNote} via Ollama...`;
+    if (decBtn) decBtn.textContent = `Queue (${state.decodeQueue.length + 1})`;
+  } else {
+    if (decBtn) decBtn.textContent = "Decode Page";
+  }
+}
+
+async function enqueueDecode(blockId = null) {
+  if (!state.bookId || !state.currentPage) return;
+  if (state.dirtyLayout) await saveLayoutEdits();
+
+  const item = { bookId: state.bookId, page: state.currentPage, blockId: blockId || null };
+  const keyOf = (x) => `${x.bookId}:${x.page}:${x.blockId || "*"}`;
+  const k = keyOf(item);
+
+  // Deduplicate accidental double-clicks (whether currently active or already queued)
+  if ((state.decodeActive && keyOf(state.decodeActive) === k) || state.decodeQueue.some(q => keyOf(q) === k)) {
+    document.getElementById("jobLatestLog").textContent =
+      `Already queued: ${item.blockId ? `p-${item.page}:${item.blockId}` : `p-${item.page}`} (ignoring duplicate click).`;
+    return;
+  }
+
+  state.decodeQueue.push(item);
+  updateQueueBanner();
+  if (!state.decodeActive) {
+    processDecodeQueue();
+  }
+}
+
+async function processDecodeQueue() {
+  if (state.decodeActive) return;
+  while (state.decodeQueue.length > 0) {
+    const item = state.decodeQueue.shift();
+    state.decodeActive = item;
+    updateQueueBanner();
+    try {
+      const payload = item.blockId ? { block_id: item.blockId } : { force: true };
+      const res = await api(`/api/books/${item.bookId}/page/${item.page}/decode`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      // Safe page-switch guard: ONLY update active view if user is still on the same book & page!
+      if (state.bookId === item.bookId && state.currentPage === item.page && state.pageData) {
+        state.pageData.decoded = res.decoded;
+        state.pageData.markdown = res.markdown;
+        document.getElementById("printedPageInput").value = res.decoded?.printed_page ?? "";
+        renderRightPane();
+      }
+      if (state.bookId === item.bookId) {
+        await loadBookPages(state.bookId);
+      }
+      const doneLbl = item.blockId ? `p-${item.page}:${item.blockId}` : `p-${item.page}`;
+      document.getElementById("jobLatestLog").textContent =
+        `Done ${doneLbl}` + (state.decodeQueue.length ? ` — ${state.decodeQueue.length} remaining in queue...` : "!");
+    } catch (e) {
+      const errLbl = item.blockId ? `p-${item.page}:${item.blockId}` : `p-${item.page}`;
+      document.getElementById("jobLatestLog").textContent = `Re-decode failed on ${errLbl}: ${e.message}`;
+    }
+  }
+  state.decodeActive = null;
+  updateQueueBanner();
+  renderInspector();
+}
+
+async function redecodeSelectedBlock() {
+  const selId = Array.from(state.selectedIds)[0];
+  if (!selId) return;
+  await enqueueDecode(selId);
+}
+
+async function setReviewStatusQuick(status) {
+  if (!state.bookId || !state.currentPage) return;
+  document.getElementById("reviewStatusSelect").value = status;
+  await api(`/api/books/${state.bookId}/page/${state.currentPage}/review`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status })
+  });
+  if (state.pageData) state.pageData.review = { ...(state.pageData.review || {}), status };
+  await loadBookPages(state.bookId);
+  document.getElementById("jobLatestLog").textContent = `Marked ${state.bookId.toUpperCase()} p-${state.currentPage} as ${status.toUpperCase()}!`;
+}
+
+// ============================================================
+// Right Pane: Markdown Renderer, Block Editor, & Search
+// ============================================================
+function simpleMarkdownToHtml(md, bookId) {
+  if (!md) return `<p style="color:var(--muted);">No decoded Markdown for this page yet. Click <b>Decode Page</b>.</p>`;
+  const lines = md.split("\n");
+  let html = "";
+  let inTable = false;
+  let tableRows = [];
+  let inCode = false;
+  let codeLang = "";
+  let codeLines = [];
+
+  const flushTable = () => {
+    if (!inTable) return;
+    html += "<table>";
+    tableRows.forEach((row, idx) => {
+      const rawCells = row.replace(/^\||\|$/g, "").split("|");
+      const cells = rawCells.map(c => c.trim());
+      if (idx === 1 && cells.every(c => /^:?-{2,}:?$/.test(c) || c === "")) return;
+      const tag = idx === 0 ? "th" : "td";
+      html += "<tr>" + rawCells.map((rc, ci) => {
+        const trimmed = rc.trim();
+        let padStyle = "";
+        if (tag === "td" && ci === 0) {
+          if (trimmed.startsWith("——") || trimmed.startsWith("-- ")) padStyle = ` style="padding-left:32px;"`;
+          else if (trimmed.startsWith("— ") || trimmed.startsWith("↳ ") || /^\s{3,}/.test(rc)) padStyle = ` style="padding-left:18px;"`;
+        }
+        return `<${tag}${padStyle}>${esc(trimmed)}</${tag}>`;
+      }).join("") + "</tr>";
+    });
+    html += "</table>";
+    inTable = false;
+    tableRows = [];
+  };
+
+  const flushCode = () => {
+    if (!inCode) return;
+    html += `<pre style="background:#070b14;border:1px solid #1f2937;border-radius:6px;padding:8px 10px;overflow-x:auto;font-family:Consolas,monospace;font-size:11px;color:#a5f3fc;margin:8px 0;"><code>${esc(codeLines.join("\n"))}</code></pre>`;
+    inCode = false;
+    codeLang = "";
+    codeLines = [];
+  };
+
+  for (const raw of lines) {
+    const leadSpaces = (raw.match(/^(\s*)/) || ["", ""])[1].length;
+    const ln = raw.trim();
+    if (ln.startsWith("```")) {
+      flushTable();
+      if (inCode) {
+        flushCode();
+      } else {
+        inCode = true;
+        codeLang = ln.slice(3).trim();
+        codeLines = [];
+      }
+      continue;
+    }
+    if (inCode) {
+      codeLines.push(raw);
+      continue;
+    }
+    if (ln.startsWith("|") && ln.includes("|")) {
+      inTable = true;
+      tableRows.push(ln);
+      continue;
+    }
+    flushTable();
+    if (!ln || ln.startsWith("<!--")) continue;
+    if (ln.startsWith("### ")) { html += `<h3>${inlineMd(ln.slice(4))}</h3>`; continue; }
+    if (ln.startsWith("## ")) { html += `<h2>${inlineMd(ln.slice(3))}</h2>`; continue; }
+    if (ln.startsWith("> ")) { html += `<blockquote>${inlineMd(ln.slice(2))}</blockquote>`; continue; }
+    const imgM = ln.match(/^!\[(.*?)\]\(assets\/(.*?)\)$/);
+    if (imgM) {
+      html += `<figure><img src="/api/books/${bookId}/assets/${imgM[2]}" alt="${esc(imgM[1])}"><figcaption style="font-size:11px;color:#9ca3af;">${esc(imgM[1])}</figcaption></figure>`;
+      continue;
+    }
+    // Preserve visual hierarchy for Markdown nested lists (`- `, `  - `, `    - `) and indented dashes (`— `)
+    const listM = raw.match(/^(\s*)([-*•]|—|–)\s+(.+)$/);
+    if (listM) {
+      const sp = listM[1].length;
+      const isEmDash = listM[2] === "—" || listM[2] === "–";
+      const depth = Math.min(4, Math.floor(sp / 2) + (isEmDash && sp === 0 ? 1 : 0));
+      const padPx = depth * 18;
+      const bullet = depth === 0 ? "&bull;" : (isEmDash ? "&mdash;" : "&#8627;");
+      html += `<div style="margin:2px 0 3px ${padPx}px;padding-left:6px;border-left:${depth > 0 ? "2px solid #1f2937" : "none"};"><span style="color:#818cf8;margin-right:6px;">${bullet}</span>${inlineMd(listM[3])}</div>`;
+      continue;
+    }
+    if (leadSpaces >= 2) {
+      const padPx = Math.min(4, Math.floor(leadSpaces / 2)) * 18;
+      html += `<p style="margin-left:${padPx}px;margin-bottom:4px;">${inlineMd(ln)}</p>`;
+      continue;
+    }
+    html += `<p>${inlineMd(ln)}</p>`;
+  }
+  flushTable();
+  flushCode();
+  return html;
+}
+function esc(s) { return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function inlineMd(s) {
+  return esc(s)
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/\*(.+?)\*/g, "<em>$1</em>");
+}
+
+function renderRightPane() {
+  const md = state.pageData?.markdown || "";
+  const isPolished = Boolean(state.pageData?.decoded?.polished_markdown);
+  const pBadge = document.getElementById("polishBadge");
+  const revBtn = document.getElementById("btnRevertPolish");
+  if (pBadge) pBadge.style.display = isPolished ? "inline-block" : "none";
+  if (revBtn) revBtn.style.display = isPolished ? "inline-block" : "none";
+
+  document.getElementById("mdRendered").innerHTML = simpleMarkdownToHtml(md, state.bookId);
+  document.getElementById("mdRaw").value = md;
+
+  const list = document.getElementById("blockEditorList");
+  list.innerHTML = "";
+  const decBlocks = state.pageData?.decoded?.blocks || [];
+  if (decBlocks.length === 0) {
+    list.innerHTML = `<p style="color:var(--muted);">Page not decoded yet. Click <b>Decode Page</b> to run Ollama OCR.</p>`;
+    return;
+  }
+
+  for (const b of decBlocks) {
+    const shortId = b.id.split(":").pop();
+    const card = document.createElement("div");
+    card.className = "blk-card" + (state.selectedIds.has(shortId) ? " sel" : "");
+    card.dataset.shortId = shortId;
+    const col = ROLE_COLORS[b.role] || "#94a3b8";
+    card.innerHTML = `
+      <div class="blk-card-head">
+        <span><b style="color:${col}">#${b.reading_order} [${b.role}]</b> <span style="color:var(--muted);font-family:Consolas,monospace;">${shortId}</span>${b.stitched_from ? ' <span class="tag laid_out">STITCHED</span>' : ""}${b.human_edited ? ' <span class="tag ver">EDITED</span>' : ""}</span>
+        <button style="padding:2px 6px;font-size:10px;" onclick="selectAndRedecode('${shortId}')">Re-OCR</button>
+      </div>
+      <textarea data-id="${b.id}">${b.content || ""}</textarea>
+    `;
+    card.onclick = () => {
+      state.selectedIds = new Set([shortId]);
+      drawCanvas();
+      renderInspector();
+      highlightBlockCard();
+    };
+    list.appendChild(card);
+  }
+}
+
+function highlightBlockCard() {
+  document.querySelectorAll(".blk-card").forEach(c => {
+    c.classList.toggle("sel", state.selectedIds.has(c.dataset.shortId));
+  });
+}
+
+async function selectAndRedecode(shortId) {
+  state.selectedIds = new Set([shortId]);
+  await redecodeSelectedBlock();
+}
+
+// ============================================================
+// Button Event Bindings
+// ============================================================
+document.getElementById("bookSelect").onchange = (e) => selectBook(e.target.value);
+document.getElementById("btnRefCorpus").onclick = openCorpusModal;
+document.getElementById("btnCorpusSkip").onclick = () => saveCorpusModal([]);
+document.getElementById("btnCorpusSave").onclick = () => {
+  const checked = Array.from(document.querySelectorAll("#corpusCheckList input[type=checkbox]:checked")).map(i => i.value);
+  saveCorpusModal(checked);
+};
+document.getElementById("chapterSelect").onchange = (e) => {
+  if (e.target.value !== "") selectChapterByIndex(parseInt(e.target.value, 10));
+};
+document.getElementById("glossaryFilter").oninput = renderGlossaryList;
+document.getElementById("btnPreRead").onclick = async () => {
+  if (!state.bookId) return;
+  await api(`/api/books/${state.bookId}/preread`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({})
+  });
+  document.getElementById("logDrawer").classList.add("open");
+  await refreshStatus();
+};
+document.getElementById("chkShowBoxes").onchange = drawCanvas;
+document.getElementById("chkPreviewRot").onchange = () => loadPage(state.currentPage);
+document.getElementById("btnPrevPage").onclick = () => { if (state.currentPage > 1) loadPage(state.currentPage - 1); };
+document.getElementById("btnNextPage").onclick = () => { if (state.currentPage < state.pages.length) loadPage(state.currentPage + 1); };
+document.addEventListener("keydown", (e) => {
+  if (["INPUT","TEXTAREA","SELECT"].includes(document.activeElement.tagName)) return;
+  if (e.key === "[" && state.currentPage > 1) loadPage(state.currentPage - 1);
+  if (e.key === "]" && state.currentPage < state.pages.length) loadPage(state.currentPage + 1);
+  if (e.key.toLowerCase() === "v" && !e.ctrlKey && !e.metaKey) setReviewStatusQuick("verified");
+  if ((e.key === "Delete" || e.key === "Backspace") && state.selectedIds.size > 0) {
+    e.preventDefault();
+    deleteSelectedBlock();
+  }
+  if (e.key === "Escape") {
+    if (state.drawMode) setDrawMode(false);
+    else { state.selectedIds.clear(); drawCanvas(); renderInspector(); }
+  }
+});
+
+document.querySelectorAll(".filter-btn").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll(".filter-btn").forEach(b => b.classList.remove("sel"));
+    btn.classList.add("sel");
+    state.filter = btn.dataset.f;
+    renderPageList();
+  };
+});
+
+document.querySelectorAll(".tab").forEach(t => {
+  t.onclick = () => {
+    document.querySelectorAll(".tab").forEach(x => x.classList.remove("sel"));
+    document.querySelectorAll(".tab-body").forEach(x => x.classList.remove("sel"));
+    t.classList.add("sel");
+    document.getElementById("tab-" + t.dataset.tab).classList.add("sel");
+  };
+});
+
+document.getElementById("btnDrawMode").onclick = () => setDrawMode(!state.drawMode);
+document.getElementById("btnMultiSelect").onclick = () => {
+  state.multiSelectMode = !state.multiSelectMode;
+  if (state.multiSelectMode) setDrawMode(false);
+  document.getElementById("btnMultiSelect").classList.toggle("active-mode", state.multiSelectMode);
+  setDrawMode(false);
+};
+document.getElementById("btnMergeSelected").onclick = () => {
+  const firstId = Array.from(state.selectedIds)[0];
+  const firstBlk = (state.pageData?.layout?.blocks || []).find(b => b.id === firstId);
+  mergeSelectedBlocks(firstBlk?.role || "paragraph");
+};
+document.getElementById("btnDeleteSelected").onclick = deleteSelectedBlock;
+document.getElementById("btnSaveLayoutTop").onclick = saveLayoutEdits;
+
+document.getElementById("btnRotToggle").onclick = async () => {
+  const cur = state.pageData?.layout?.page_metadata?.body_rotation_deg || 0;
+  const nextRot = cur === 90 ? 0 : 90;
+  await api(`/api/books/${state.bookId}/page/${state.currentPage}/layout`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ force_rotation_deg: nextRot })
+  });
+  await loadPage(state.currentPage);
+  await loadBookPages(state.bookId);
+};
+
+document.getElementById("btnRerunLayout").onclick = async () => {
+  await api(`/api/books/${state.bookId}/page/${state.currentPage}/layout`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({})
+  });
+  await loadPage(state.currentPage);
+};
+
+document.getElementById("reviewStatusSelect").onchange = (e) => setReviewStatusQuick(e.target.value);
+document.getElementById("btnQuickVerify").onclick = () => setReviewStatusQuick("verified");
+
+document.getElementById("btnDecodePage").onclick = () => enqueueDecode(null);
+
+document.getElementById("btnPolishPage").onclick = async () => {
+  if (!state.bookId || !state.currentPage) return;
+  const btn = document.getElementById("btnPolishPage");
+  const targetBook = state.bookId;
+  const targetPage = state.currentPage;
+  btn.disabled = true;
+  btn.textContent = "Polishing...";
+  document.getElementById("jobLatestLog").textContent = `Polishing Markdown on p-${targetPage} via Ollama (text-only)...`;
+  try {
+    const res = await api(`/api/books/${targetBook}/page/${targetPage}/polish`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({})
+    });
+    if (state.bookId === targetBook && state.currentPage === targetPage && state.pageData) {
+      state.pageData.decoded = res.decoded;
+      state.pageData.markdown = res.markdown;
+      renderRightPane();
+    }
+    const fid = res.stats ? `${(res.stats.numeric_fidelity * 100).toFixed(1)}% numeric fidelity` : "ok";
+    document.getElementById("jobLatestLog").textContent = `Polished p-${targetPage} cleanly (${fid})!`;
+  } catch (e) {
+    alert("Polish MD failed: " + e.message);
+    document.getElementById("jobLatestLog").textContent = `Polish MD skipped on p-${targetPage}: ${e.message}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Polish MD";
+  }
+};
+
+document.getElementById("btnRevertPolish").onclick = async () => {
+  if (!state.bookId || !state.currentPage) return;
+  const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/polish`, { method: "DELETE" });
+  state.pageData.decoded = res.decoded;
+  state.pageData.markdown = res.markdown;
+  renderRightPane();
+  document.getElementById("jobLatestLog").textContent = `Reverted p-${state.currentPage} to raw block Markdown.`;
+};
+
+document.getElementById("btnSaveAll").onclick = async () => {
+  if (state.dirtyLayout) await saveLayoutEdits();
+  const printedVal = document.getElementById("printedPageInput").value;
+  const reviewStatus = document.getElementById("reviewStatusSelect").value;
+  if (state.pageData?.decoded) {
+    const editedBlocks = [];
+    document.querySelectorAll("#blockEditorList textarea").forEach(ta => {
+      editedBlocks.push({ id: ta.dataset.id, content: ta.value });
+    });
+    const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/content`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        blocks: editedBlocks,
+        printed_page: printedVal ? parseInt(printedVal, 10) : null,
+        review_status: reviewStatus,
+      })
+    });
+    state.pageData.decoded = res.decoded;
+    state.pageData.markdown = res.markdown;
+    renderRightPane();
+  } else {
+    await saveLayoutEdits();
+  }
+  await loadBookPages(state.bookId);
+  document.getElementById("jobLatestLog").textContent = `Saved p-${state.currentPage} (${reviewStatus})!`;
+};
+
+async function startBatch(mode) {
+  if (state.dirtyLayout) await saveLayoutEdits();
+  const rangeTxt = document.getElementById("rangeInput").value.trim();
+  const forceVal = !!document.getElementById("chkForceRange")?.checked;
+  const autoPolishVal = !!document.getElementById("chkAutoPolish")?.checked;
+  const payload = {
+    book_id: state.bookId,
+    mode,
+    pages: mode === "autorun" ? null : (rangeTxt || null),
+    start_page: mode === "autorun" ? state.currentPage : 1,
+    force: mode === "decode_range" ? forceVal : false,
+    auto_polish: autoPolishVal,
+  };
+  await api("/api/jobs/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  document.getElementById("logDrawer").classList.add("open");
+  await refreshStatus();
+}
+
+document.getElementById("btnLayoutSweep").onclick = () => startBatch("layout_only");
+document.getElementById("btnDecodeRange").onclick = () => startBatch("decode_range");
+document.getElementById("btnAutoRun").onclick = () => startBatch("autorun");
+document.getElementById("btnStopJob").onclick = () => api("/api/jobs/stop", { method: "POST" });
+document.getElementById("btnToggleLogs").onclick = () => document.getElementById("logDrawer").classList.toggle("open");
+
+document.getElementById("btnRebuild").onclick = async () => {
+  const btn = document.getElementById("btnRebuild");
+  btn.disabled = true;
+  btn.textContent = "Indexing...";
+  try {
+    const res = await api(`/api/books/${state.bookId}/rebuild`, { method: "POST" });
+    document.getElementById("jobLatestLog").textContent =
+      `Rebuilt ${state.bookId}: ${res.stats.nodes_indexed} nodes, ${res.stats.edges_indexed} edges (${res.stats.embedding_models.join(", ")})`;
+  } catch (e) {
+    alert("Rebuild failed: " + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Rebuild Index";
+  }
+};
+
+document.getElementById("btnSearch").onclick = runSearch;
+document.getElementById("searchInput").onkeydown = (e) => { if (e.key === "Enter") runSearch(); };
+
+async function runSearch() {
+  const q = document.getElementById("searchInput").value.trim();
+  if (!q) return;
+  const box = document.getElementById("searchResults");
+  box.innerHTML = `<p style="color:var(--muted);">Searching 768-d vectors + FTS5 + metanyms...</p>`;
+  const res = await api(`/api/search?q=${encodeURIComponent(q)}&top_k=6`);
+  if (!res.results || res.results.length === 0) {
+    box.innerHTML = `<p style="color:var(--muted);">No matches found yet. Decode pages and click <b>Rebuild Index</b>.</p>`;
+    return;
+  }
+  box.innerHTML = "";
+  for (const h of res.results) {
+    const card = document.createElement("div");
+    card.className = "search-hit";
+    const pdfP = h.citation?.pdf_page || (h.citation?.pdf_pages ? h.citation.pdf_pages[0] : null);
+    const jumpBtn = pdfP ? `<button style="padding:2px 6px;font-size:10px;" onclick="loadPage(${pdfP})">Open p-${pdfP}</button>` : "";
+    card.innerHTML = `
+      <div class="search-hit-head"><span>[${h.node_type}] ${esc(h.title)}</span>${jumpBtn}</div>
+      <div class="search-meta">cos768=${h.cosine_768} | cats=[${h.categories.join(", ")}] | pages=${JSON.stringify(h.pages)}</div>
+      <div class="md-view">${simpleMarkdownToHtml(h.content_markdown.slice(0, 900), state.bookId)}</div>
+    `;
+    box.appendChild(card);
+  }
+}
+
+init();
+</script>
+</body>
+</html>

@@ -1,0 +1,42 @@
+# ======================================================================
+# gygAIx — Strict BYOB (Bring Your Own Books) & Workspace .gitignore
+# NEVER commit copyrighted RPG manuals, scans, decoded book text, or DBs!
+# ======================================================================
+
+# Copyrighted source books & scanned page archives
+books/
+dmg/
+*.pdf
+
+# Per-book ingestion workspaces (decoded text, cropped art/maps, book_map, caches)
+workspace/
+
+# Generated SQLite + 768-d vector + NetworkX knowledge bases
+knowledge/
+*.db
+*.sqlite
+*.sqlite3
+
+# Visual diagnostic screenshots / golden overlays containing book scans
+docs/golden_eval/
+docs/diagnostics/
+
+# Archived legacy scratch notebooks & raw outputs
+archive/
+
+# Personal / scratch local files
+fucker.txt
+*.log
+.env
+.env.*
+
+# Python / OS / IDE artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+.DS_Store
+Thumbs.db

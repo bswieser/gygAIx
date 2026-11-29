@@ -1,0 +1,16 @@
+# Core Engine 1 (Document Ingestion, Layout, & 768-d Semantic Rules Graph)
+opencv-python>=4.9.0
+numpy>=1.26.0
+Pillow>=10.2.0
+pypdfium2>=4.26.0
+requests>=2.31.0
+networkx>=3.2.0
+
+# Ingestion Studio Web UI Server
+fastapi>=0.110.0
+uvicorn>=0.27.0
+pydantic>=2.6.0
+
+# Optional: Automated UI & FastAPI Test Harness
+# playwright>=1.42.0
+# httpx>=0.27.0

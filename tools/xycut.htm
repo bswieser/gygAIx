@@ -1,0 +1,1452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ultimate Recursive XY-Cut Parser</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+    <style>
+        body { 
+            font-family: 'Inter', sans-serif; 
+            background-color: #0b0f19;
+        }
+        .code-font {
+            font-family: 'JetBrains Mono', monospace;
+        }
+        ::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #111827;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #374151;
+            border-radius: 4px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #4b5563;
+        }
+    </style>
+</head>
+<body class="h-screen text-slate-100 flex flex-col overflow-hidden">
+
+    <header class="bg-slate-900 border-b border-slate-800 py-3 px-6 shrink-0 shadow-lg z-20">
+        <div class="max-w-[1700px] mx-auto flex flex-col sm:flex-row justify-between items-center gap-3">
+            <div class="flex items-center gap-3">
+                <div class="p-2 bg-indigo-600/20 text-indigo-400 rounded-lg border border-indigo-500/30">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"></path>
+                    </svg>
+                </div>
+                <div>
+                    <h1 class="text-base font-extrabold text-white tracking-tight flex items-center gap-2">
+                        Ultimate XY-Cut Layout Parser
+                    </h1>
+                    <p class="text-[10px] text-slate-400">Semantic Crawler + Adaptive XY-Cut + Texture Verification</p>
+                </div>
+            </div>
+            
+            <div class="flex items-center gap-2">
+                <select id="mockSelect" class="bg-slate-800 border border-slate-700 text-xs text-slate-200 rounded-lg px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-indigo-500">
+                    <option value="light">Standard Academic (Light)</option>
+                    <option value="dark">Inverted Document (Dark Mode)</option>
+                    <option value="bordered">Dirty Scan (Black Border)</option>
+                </select>
+                <button id="loadMockBtn" class="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold py-1.5 px-3 rounded-lg transition-all shadow flex items-center gap-1.5 border border-indigo-500">
+                    Load Template
+                </button>
+                <label for="imageLoader" class="cursor-pointer bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold py-1.5 px-3 rounded-lg border border-slate-700 transition-all flex items-center gap-1.5 shadow" title="Upload custom document">
+                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>
+                    Upload Image
+                </label>
+                <input type="file" id="imageLoader" accept="image/*" class="hidden">
+            </div>
+        </div>
+    </header>
+
+    <main class="flex-grow p-4 max-w-[1700px] mx-auto w-full grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch overflow-hidden">
+        
+        <div class="lg:col-span-3 flex flex-col gap-4 overflow-y-auto pr-1">
+            
+            <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 shadow-xl">
+                <div class="flex items-center justify-between mb-3 border-b border-slate-800 pb-2">
+                    <h3 class="font-bold text-white text-xs uppercase tracking-wider text-indigo-400">Settings Pane</h3>
+                    <span class="text-[9px] bg-emerald-950/80 text-emerald-300 px-1.5 py-0.5 rounded font-bold border border-emerald-700/30">Adaptive Engine</span>
+                </div>
+                
+                <div class="space-y-4">
+                     <!-- Adaptive Switch -->
+                     <div class="flex items-center justify-between bg-slate-950 p-2.5 rounded-lg border border-slate-800">
+                        <div>
+                            <label class="text-[11px] font-bold text-slate-200">Auto-Tune XY Thresholds</label>
+                            <p class="text-[9px] text-slate-400 mt-0.5">Dynamically scales tolerance by Box Height/Width.</p>
+                        </div>
+                        <label class="relative inline-flex items-center cursor-pointer">
+                            <input type="checkbox" id="autoAdjustToggle" checked class="sr-only peer">
+                            <div class="w-9 h-5 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-300 after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
+                        </label>
+                    </div>
+
+                    <!-- Max Depth -->
+                    <div>
+                        <div class="flex justify-between items-center mb-1">
+                            <label class="text-[11px] font-medium text-slate-300">Max Tree Depth</label>
+                            <span id="depthValue" class="text-xs text-indigo-400 font-bold code-font">4</span>
+                        </div>
+                        <input type="range" id="depthSlider" min="1" max="6" value="4" class="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500">
+                    </div>
+
+                    <!-- Min Column Gutter -->
+                    <div>
+                        <div class="flex justify-between items-center mb-1">
+                            <label class="text-[11px] font-medium text-slate-300">Min Column Gutter (V-Cut)</label>
+                            <span id="colGutterValue" class="text-xs text-indigo-400 font-bold code-font">18px</span>
+                        </div>
+                        <input type="range" id="colGutterSlider" min="2" max="60" value="18" class="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500">
+                    </div>
+
+                    <!-- Min Row Gutter -->
+                    <div>
+                        <div class="flex justify-between items-center mb-1">
+                            <label class="text-[11px] font-medium text-slate-300">Min Row Gutter (H-Cut)</label>
+                            <span id="rowGutterValue" class="text-xs text-indigo-400 font-bold code-font">10px</span>
+                        </div>
+                        <input type="range" id="rowGutterSlider" min="2" max="60" value="10" class="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500">
+                    </div>
+
+                    <!-- Baseline Gutter Tolerance -->
+                    <div id="damNoiseControlGroup" class="opacity-40 transition-opacity">
+                        <div class="flex justify-between items-center mb-1">
+                            <label class="text-[11px] font-medium text-slate-300">Base Noise Tol. (If Adaptive off)</label>
+                            <span id="damNoiseValue" class="text-xs text-indigo-400 font-bold code-font">0.3%</span>
+                        </div>
+                        <input type="range" id="damNoiseSlider" min="0" max="5" step="0.1" value="0.3" class="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500">
+                    </div>
+                </div>
+
+                <!-- Process CTA Matrix -->
+                <div class="mt-4 flex flex-col gap-1.5">
+                    <button id="processBtn" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold py-2 px-3 rounded-lg shadow transition-colors duration-150 flex justify-center items-center gap-2" disabled>
+                        Run Ultimate Segmenter
+                    </button>
+                    <div class="grid grid-cols-2 gap-1.5">
+                        <button id="exportBtn" class="bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold py-1.5 px-2 rounded-lg border border-slate-700 transition-colors duration-150 flex justify-center items-center gap-1 text-[11px] shadow" disabled>
+                            Export JSON
+                        </button>
+                        <button id="copyJsonBtn" class="bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold py-1.5 px-2 rounded-lg border border-slate-700 transition-colors duration-150 flex justify-center items-center gap-1 text-[11px] shadow" disabled>
+                            Copy Payload
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 shadow-xl">
+                <h3 class="font-bold text-white text-xs mb-3 uppercase tracking-wider text-indigo-400 border-b border-slate-800 pb-2">Layer Views</h3>
+                <div class="space-y-2">
+                    <label class="flex items-center space-x-3 cursor-pointer group">
+                        <input type="checkbox" id="showImage" checked class="form-checkbox text-indigo-600 bg-slate-800 border-slate-700 w-4 h-4 rounded accent-indigo-500">
+                        <span class="text-xs font-semibold text-slate-300 group-hover:text-white transition-colors">Show Document Ink</span>
+                    </label>
+                    <label class="flex items-center space-x-3 cursor-pointer group">
+                        <input type="checkbox" id="showLines" checked class="form-checkbox text-rose-600 bg-slate-800 border-slate-700 w-4 h-4 rounded accent-rose-500">
+                        <span class="text-xs font-semibold text-slate-300 group-hover:text-white transition-colors flex items-center gap-1.5">
+                            Show Semantic Lines
+                            <span class="inline-flex gap-1 items-center ml-1">
+                                <span class="inline-block w-2.5 h-2.5 bg-rose-500 rounded-full" title="Solid"></span>
+                                <span class="inline-block w-2.5 h-2.5 bg-yellow-500 rounded-full" title="Dashed"></span>
+                                <span class="inline-block w-2.5 h-2.5 bg-purple-500 rounded-full" title="Dotted"></span>
+                            </span>
+                        </span>
+                    </label>
+                    <label class="flex items-center space-x-3 cursor-pointer group">
+                        <input type="checkbox" id="showDams" checked class="form-checkbox text-cyan-600 bg-slate-800 border-slate-700 w-4 h-4 rounded accent-cyan-500">
+                        <span class="text-xs font-semibold text-slate-300 group-hover:text-white transition-colors flex items-center gap-1.5">
+                            Show Separation Dams
+                            <span class="inline-block w-3 h-3 bg-cyan-500/30 border border-cyan-400 rounded-sm"></span>
+                        </span>
+                    </label>
+                    <label class="flex items-center space-x-3 cursor-pointer group">
+                        <input type="checkbox" id="showBlocks" checked class="form-checkbox text-purple-600 bg-slate-800 border-slate-700 w-4 h-4 rounded accent-purple-500">
+                        <span class="text-xs font-semibold text-slate-300 group-hover:text-white transition-colors flex items-center gap-1.5">
+                            Show Content Blocks
+                            <span class="inline-block w-3 h-3 bg-purple-500/20 border border-purple-500 rounded-sm"></span>
+                        </span>
+                    </label>
+                    <label class="flex items-center space-x-3 cursor-pointer group">
+                        <input type="checkbox" id="showGroups" checked class="form-checkbox text-amber-500 bg-slate-800 border-slate-700 w-4 h-4 rounded accent-amber-500">
+                        <span class="text-xs font-semibold text-slate-300 group-hover:text-white transition-colors flex items-center gap-1.5">
+                            Show Structural Groups
+                            <span class="inline-block w-3 h-3 border border-dashed border-amber-500 rounded-sm"></span>
+                        </span>
+                    </label>
+                </div>
+            </div>
+
+            <div id="statusOutput" class="text-[10px] leading-relaxed bg-slate-950 p-3 rounded-xl border border-slate-800/80 text-slate-400 font-mono shadow-inner h-28 overflow-y-auto">
+                Initialized. Click "Load Template" to test the ultimate analyzer.
+            </div>
+        </div>
+
+        <div class="lg:col-span-9 flex flex-col gap-3 overflow-hidden min-h-0">
+            
+            <div class="flex border-b border-slate-800 shrink-0">
+                <button id="viewCanvasTab" class="py-2 px-4 font-semibold text-xs border-b-2 border-indigo-500 text-white flex items-center gap-2">
+                    Interactive Workspace
+                </button>
+                <button id="viewDataTab" class="py-2 px-4 font-semibold text-xs border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition-colors flex items-center gap-2">
+                    JSON Layout Schema
+                </button>
+            </div>
+
+            <div id="canvasTabContent" class="flex-grow flex flex-col xl:flex-row gap-4 overflow-hidden h-full min-h-0">
+                
+                <div class="flex-grow flex flex-col bg-slate-950 border border-slate-800 rounded-xl p-3 shadow-2xl relative overflow-hidden h-full min-h-0">
+                    <div class="absolute inset-0 bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:16px_16px] opacity-30 pointer-events-none"></div>
+                    
+                    <div class="relative z-10 flex justify-between items-center mb-2 bg-slate-900/80 p-1.5 rounded-lg border border-slate-800/80 shrink-0">
+                        <span class="text-[10px] font-semibold text-slate-400 tracking-wide flex items-center gap-1.5">
+                            <span class="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-pulse"></span> Perfect Viewport Fit (No scrollbars)
+                        </span>
+                        <span id="adaptiveBanner" class="text-[9px] text-amber-400 font-mono bg-amber-950/40 border border-amber-900/40 rounded px-1.5 py-0.5 hidden"></span>
+                        <span class="text-[9px] text-slate-500 font-mono" id="canvasDimensionsInfo">0 x 0</span>
+                    </div>
+
+                    <div id="canvasViewport" class="relative z-10 flex-grow flex justify-center items-center overflow-hidden rounded border border-slate-900 bg-slate-950 w-full min-h-0">
+                        <canvas id="mainCanvas" class="border border-slate-800 bg-white rounded shadow-2xl cursor-crosshair max-w-full max-h-full object-contain transition-all duration-200"></canvas>
+                        <canvas id="processingCanvas" class="hidden"></canvas>
+                    </div>
+                </div>
+
+                <div class="w-full xl:w-[280px] shrink-0 bg-slate-900 border border-slate-800 rounded-xl p-3 flex flex-col h-[250px] xl:h-full overflow-hidden shadow-xl">
+                    <div class="border-b border-slate-800 pb-2 mb-2 shrink-0">
+                        <h4 class="font-bold text-[11px] uppercase tracking-wider text-indigo-400 flex items-center justify-between">
+                            Layout Elements
+                            <span id="leafCountBadge" class="bg-indigo-900/50 text-indigo-300 font-mono text-[9px] px-1.5 py-0.5 rounded-full border border-indigo-700/30">0</span>
+                        </h4>
+                        <p class="text-[9px] text-slate-500 mt-0.5">Hierarchical groups mapping nested segments</p>
+                    </div>
+                    
+                    <div id="nodesList" class="flex-grow overflow-y-auto space-y-1.5 pr-1 text-xs">
+                        <div class="text-slate-500 italic text-center py-6 text-[11px]">No elements detected. Please process a page.</div>
+                    </div>
+                </div>
+
+            </div>
+
+            <div id="dataTabContent" class="hidden flex-grow bg-slate-950 border border-slate-800 rounded-xl p-4 shadow-2xl relative overflow-hidden h-full">
+                <div class="absolute right-4 top-4 z-10">
+                    <button id="copyJsonBtn2" class="bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-1 px-2.5 rounded text-[10px] transition shadow flex items-center gap-1">
+                        Copy JSON Schema
+                    </button>
+                </div>
+                <pre class="overflow-auto h-full text-slate-300 text-[11px] code-font bg-slate-950 p-4 rounded border border-slate-800" id="jsonPre">No computed schema. Run segmenter first.</pre>
+            </div>
+
+        </div>
+    </main>
+
+    <div id="tooltip" class="pointer-events-none absolute z-50 hidden backdrop-filter backdrop-blur-md bg-slate-900/95 border border-slate-700 shadow-2xl rounded-lg p-2.5 text-xs text-slate-200 w-52">
+        <div class="flex justify-between items-center mb-1.5 border-b border-slate-800 pb-1">
+            <span class="text-[9px] font-bold text-slate-400 uppercase tracking-wider">Target Node</span>
+            <span id="tt-id" class="text-[9px] bg-indigo-900/60 text-indigo-300 font-bold px-1.5 py-0.5 rounded font-mono border border-indigo-700/30">Node #0</span>
+        </div>
+        <div class="space-y-1">
+            <div class="flex justify-between">
+                <span class="text-slate-400 text-[10px]">Tree Depth:</span>
+                <span id="tt-depth" class="font-bold text-white code-font text-[10px]">0</span>
+            </div>
+            <div class="flex justify-between">
+                <span class="text-slate-400 text-[10px]">Coordinates:</span>
+                <span id="tt-coords" class="text-white code-font font-semibold text-[10px]">0, 0</span>
+            </div>
+            <div class="flex justify-between">
+                <span class="text-slate-400 text-[10px]">Ink Density:</span>
+                <span id="tt-density" class="text-purple-400 font-extrabold code-font text-[10px]">0%</span>
+            </div>
+            <div class="flex justify-between">
+                <span class="text-slate-400 text-[10px]">Parent Group:</span>
+                <span id="tt-parent" class="text-amber-400 font-semibold code-font text-[10px]">None</span>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const imageLoader = document.getElementById('imageLoader');
+        const mainCanvas = document.getElementById('mainCanvas');
+        const ctx = mainCanvas.getContext('2d');
+        const processingCanvas = document.getElementById('processingCanvas');
+        const pCtx = processingCanvas.getContext('2d', { willReadFrequently: true });
+        const tooltip = document.getElementById('tooltip');
+        
+        let currentImage = null;
+        let currentFileName = "mock_template";
+        let originalW = 0, originalH = 0;
+        let pW = 0, pH = 0; 
+        let scaleFactor = 1;
+        let imgDataArray = null;
+        
+        // Data arrays
+        let detectedLines = []; 
+        let hierarchicalDams = []; 
+        let finalBlocks = []; 
+        let intermediateGroups = [];
+        let layoutTreeRoot = null;
+        
+        let hoveredIndex = -1;
+        let hoveredGroupKey = null;
+
+        let nodeCounter = 0;
+        let groupCounter = 0;
+
+        let invertedMode = false;
+        let cropLeft = 0, cropRight = 0, cropTop = 0, cropBottom = 0;
+
+        // Settings variables
+        let maxDepth, minColThick, minRowThick, noiseTol;
+        let autoAdjustEnabled = true;
+
+        const setupSlider = (id, valId, suffix = '') => {
+            const slider = document.getElementById(id);
+            const valDisplay = document.getElementById(valId);
+            slider.addEventListener('input', (e) => {
+                valDisplay.textContent = e.target.value + suffix;
+                if (currentImage) runPipeline();
+            });
+        };
+        setupSlider('depthSlider', 'depthValue');
+        setupSlider('colGutterSlider', 'colGutterValue', 'px');
+        setupSlider('rowGutterSlider', 'rowGutterValue', 'px');
+        setupSlider('damNoiseSlider', 'damNoiseValue', '%');
+
+        // Manage auto-tuning toggle
+        const autoToggle = document.getElementById('autoAdjustToggle');
+        const noiseGroup = document.getElementById('damNoiseControlGroup');
+        autoToggle.addEventListener('change', (e) => {
+            autoAdjustEnabled = e.target.checked;
+            if (autoAdjustEnabled) {
+                noiseGroup.classList.add('opacity-40');
+            } else {
+                noiseGroup.classList.remove('opacity-40');
+            }
+            if (currentImage) runPipeline();
+        });
+
+        function logStatus(msg, statusType = 'info') {
+            const el = document.getElementById('statusOutput');
+            const prefix = `[${new Date().toLocaleTimeString()}] `;
+            let colorClass = 'text-slate-400';
+            if (statusType === 'success') colorClass = 'text-emerald-400';
+            if (statusType === 'warning') colorClass = 'text-amber-400';
+            if (statusType === 'error') colorClass = 'text-rose-400';
+            
+            el.innerHTML = `<span class="text-slate-600">${prefix}</span><span class="${colorClass}">${msg}</span><br>` + el.innerHTML;
+        }
+
+        document.getElementById('viewCanvasTab').addEventListener('click', () => toggleTab('canvas'));
+        document.getElementById('viewDataTab').addEventListener('click', () => toggleTab('data'));
+
+        function toggleTab(tab) {
+            const cTab = document.getElementById('viewCanvasTab');
+            const dTab = document.getElementById('viewDataTab');
+            const cCont = document.getElementById('canvasTabContent');
+            const dCont = document.getElementById('dataTabContent');
+
+            if (tab === 'canvas') {
+                cTab.className = "py-2 px-4 font-semibold text-xs border-b-2 border-indigo-500 text-white flex items-center gap-2";
+                dTab.className = "py-2 px-4 font-semibold text-xs border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition-colors flex items-center gap-2";
+                cCont.classList.remove('hidden');
+                dCont.classList.add('hidden');
+            } else {
+                dTab.className = "py-2 px-4 font-semibold text-xs border-b-2 border-indigo-500 text-white flex items-center gap-2";
+                cTab.className = "py-2 px-4 font-semibold text-xs border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition-colors flex items-center gap-2";
+                dCont.classList.remove('hidden');
+                cCont.classList.add('hidden');
+            }
+        }
+
+        const isInk = (x, y) => {
+            if (x < 0 || x >= pW || y < 0 || y >= pH) return false;
+            let idx = (y * pW + x) * 4;
+            let gray = 0.299 * imgDataArray[idx] + 0.587 * imgDataArray[idx+1] + 0.114 * imgDataArray[idx+2];
+            return invertedMode ? gray > 100 : gray < 225;
+        };
+
+        const trimRegion = (rx, ry, rw, rh) => {
+            let minX = rx + rw, maxX = rx, minY = ry + rh, maxY = ry;
+            let foundInk = false;
+            for (let y = ry; y < ry + rh; y++) {
+                for (let x = rx; x < rx + rw; x++) {
+                    if (isInk(x, y)) {
+                        foundInk = true;
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+            if (!foundInk) return null;
+            return {
+                x: Math.max(rx, minX - 1), 
+                y: Math.max(ry, minY - 1), 
+                w: Math.min(rw, (maxX - minX) + 3), 
+                h: Math.min(rh, (maxY - minY) + 3)
+            };
+        };
+
+        const analyzeBlockDensity = (rx, ry, rw, rh) => {
+            let inkCount = 0;
+            let total = rw * rh;
+            if (total === 0) return 0;
+            for(let y = ry; y < ry + rh; y++) {
+                for(let x = rx; x < rx + rw; x++) {
+                    if(isInk(x, y)) inkCount++;
+                }
+            }
+            return inkCount / total;
+        };
+
+        // INNOVATION 2: Texture Verification (Stroke/Edge Counter)
+        // Helps distinguish long strings of text from true structural lines
+        const isTextTexture = (rx, ry, rw, rh, axis) => {
+            let maxStrokes = 0;
+            let length = axis === 'h' ? rw : rh;
+            let breadth = axis === 'h' ? rh : rw;
+            
+            for (let b = 0; b < breadth; b++) {
+                let strokes = 0;
+                let lastInk = false;
+                for (let l = 0; l < length; l++) {
+                    let x = axis === 'h' ? rx + l : rx + b;
+                    let y = axis === 'h' ? ry + b : ry + l;
+                    let currentInk = isInk(x, y);
+                    
+                    if (currentInk && !lastInk) strokes++; 
+                    lastInk = currentInk;
+                }
+                if (strokes > maxStrokes) maxStrokes = strokes;
+            }
+            
+            let maxAllowedStrokes = Math.max(12, length / 20); 
+            return maxStrokes > maxAllowedStrokes;
+        };
+
+        const findAllGaps = (rx, ry, rw, rh, axis, minGap, activeNoiseTol) => {
+            let profile = []; 
+            let length = axis === 'v' ? rw : rh;
+            let breadth = axis === 'v' ? rh : rw;
+
+            for (let i = 0; i < length; i++) {
+                let inkCount = 0;
+                for (let j = 0; j < breadth; j++) {
+                    let x = axis === 'v' ? rx + i : rx + j;
+                    let y = axis === 'v' ? ry + j : ry + i;
+                    if (isInk(x, y)) inkCount++;
+                }
+                profile.push(inkCount / breadth); 
+            }
+
+            let gaps = [];
+            let inGap = false;
+            let gapStart = 0;
+
+            for (let i = 0; i < length; i++) {
+                if (profile[i] <= activeNoiseTol) {
+                    if (!inGap) {
+                        inGap = true;
+                        gapStart = i;
+                    }
+                } else {
+                    if (inGap) {
+                        inGap = false;
+                        let gapSize = i - gapStart;
+                        if (gapStart > 2 && i < length - 2 && gapSize >= minGap) {
+                            gaps.push({ start: gapStart, size: gapSize });
+                        }
+                    }
+                }
+            }
+            return gaps;
+        };
+
+        function sliceRecursive(rx, ry, rw, rh, depth, parentId = null) {
+            let trimmed = trimRegion(rx, ry, rw, rh);
+            if (!trimmed) return null;
+
+            let node = {
+                id: `node_${++nodeCounter}`,
+                x: trimmed.x, y: trimmed.y, w: trimmed.w, h: trimmed.h,
+                depth: depth, parentId: parentId, type: 'leaf', children: []
+            };
+
+            if (depth >= maxDepth) {
+                node.density = analyzeBlockDensity(trimmed.x, trimmed.y, trimmed.w, trimmed.h);
+                finalBlocks.push(node);
+                return node;
+            }
+
+            // INNOVATION 3: Adaptive XY-Cut Local Thresholding
+            let localVNoiseTol = noiseTol;
+            let localHNoiseTol = noiseTol;
+
+            if (autoAdjustEnabled) {
+                localVNoiseTol = Math.max(0.003, Math.min(0.035, 14 / trimmed.h));
+                localHNoiseTol = Math.max(0.003, Math.min(0.035, 14 / trimmed.w));
+            }
+
+            // Try Vertical (Column) cut
+            let vGaps = findAllGaps(trimmed.x, trimmed.y, trimmed.w, trimmed.h, 'v', minColThick, localVNoiseTol);
+
+            if (vGaps.length > 0) {
+                node.type = 'vertical_group';
+                node.id = `group_${++groupCounter}`;
+                intermediateGroups.push(node);
+
+                let subBlocks = executeCuts(trimmed, vGaps, 'v', depth);
+                for (let sb of subBlocks) {
+                    let child = sliceRecursive(sb.x, sb.y, sb.w, sb.h, depth + 1, node.id);
+                    if (child) node.children.push(child);
+                }
+            } else {
+                // Try Horizontal (Row) cut
+                let hGaps = findAllGaps(trimmed.x, trimmed.y, trimmed.w, trimmed.h, 'h', minRowThick, localHNoiseTol);
+
+                if (hGaps.length > 0) {
+                    node.type = 'horizontal_group';
+                    node.id = `group_${++groupCounter}`;
+                    intermediateGroups.push(node);
+
+                    let subBlocks = executeCuts(trimmed, hGaps, 'h', depth);
+                    for (let sb of subBlocks) {
+                        let child = sliceRecursive(sb.x, sb.y, sb.w, sb.h, depth + 1, node.id);
+                        if (child) node.children.push(child);
+                    }
+                } else {
+                     // Leaf
+                    node.density = analyzeBlockDensity(trimmed.x, trimmed.y, trimmed.w, trimmed.h);
+                    finalBlocks.push(node);
+                }
+            }
+            return node;
+        }
+
+        function executeCuts(region, gaps, axis, depth) {
+            let currentStart = axis === 'v' ? region.x : region.y;
+            let end = axis === 'v' ? region.x + region.w : region.y + region.h;
+            let subBlocks = [];
+
+            for (let gap of gaps) {
+                let gapStart = (axis === 'v' ? region.x : region.y) + gap.start;
+                let blockSize = gapStart - currentStart;
+
+                if (blockSize > 0) {
+                    if (axis === 'v') subBlocks.push({ x: currentStart, y: region.y, w: blockSize, h: region.h });
+                    else subBlocks.push({ x: region.x, y: currentStart, w: region.w, h: blockSize });
+                }
+
+                if (axis === 'v') hierarchicalDams.push({ x: gapStart, y: region.y, w: gap.size, h: region.h, depth, axis });
+                else hierarchicalDams.push({ x: region.x, y: gapStart, w: region.w, h: gap.size, depth, axis });
+                
+                currentStart = gapStart + gap.size;
+            }
+
+            let finalBlockSize = end - currentStart;
+            if (finalBlockSize > 0) {
+                if (axis === 'v') subBlocks.push({ x: currentStart, y: region.y, w: finalBlockSize, h: region.h });
+                else subBlocks.push({ x: region.x, y: currentStart, w: region.w, h: finalBlockSize });
+            }
+            return subBlocks;
+        }
+
+        function classifyLineType(segments) {
+            if (!segments || segments.length === 0) return 'solid_line';
+            if (segments.length === 1) return 'solid_line';
+
+            let avgRun = 0;
+            let avgGap = 0;
+            let validGaps = 0;
+
+            for (let i = 0; i < segments.length; i++) {
+                avgRun += segments[i].run;
+                if (i > 0) {
+                    avgGap += segments[i].gap;
+                    validGaps++;
+                }
+            }
+
+            avgRun = avgRun / segments.length;
+            avgGap = validGaps > 0 ? avgGap / validGaps : 0;
+
+            // Dotted: Very short runs, consistent short gaps
+            if (avgRun <= 5 && avgGap > 2 && avgGap < 15) {
+                return 'dotted_line';
+            }
+            // Dashed: Longer runs, consistent gaps
+            else if (avgRun > 5 && avgRun <= 40 && avgGap > 3 && avgGap < 30) {
+                 return 'dashed_line';
+            }
+            return 'solid_line';
+        }
+
+        function extractGlobalLines() {
+            detectedLines = [];
+            // Use 15% as baseline crawler length
+            let minHLength = pW * 0.15; 
+            let minVLength = pH * 0.15; 
+            
+            // INNOVATION 1: Semantic Strict Brush Crawler
+            let maxThickness = Math.max(3, Math.floor(6 * scaleFactor));
+            let maxPatternGap = Math.floor(35 * scaleFactor); 
+            let marginPx = Math.floor(15 * scaleFactor); 
+
+            const getHThickness = (x, y) => {
+                let left = x, right = x;
+                while (left > 0 && (x - left) <= maxThickness && isInk(left - 1, y)) left--;
+                while (right < pW - 1 && (right - x) <= maxThickness && isInk(right + 1, y)) right++;
+                return (right - left) + 1;
+            };
+
+            const getVThickness = (x, y) => {
+                let top = y, bottom = y;
+                while (top > 0 && (y - top) <= maxThickness && isInk(x, top - 1)) top--;
+                while (bottom < pH - 1 && (bottom - y) <= maxThickness && isInk(x, bottom + 1)) bottom++;
+                return (bottom - top) + 1;
+            };
+
+            const walkHorizontalPattern = (startX, startY) => {
+                let x = startX;
+                let currentY = startY;
+                let endX = startX;
+                let currentGap = 0;
+                let currentRun = 0;
+                let segments = [];
+                let bounds = { minY: startY, maxY: startY };
+                let isWalking = true;
+
+                while (x <= cropRight && isWalking) {
+                    let foundThinInk = false;
+                    let hitThickInk = false;
+                    let bestY = currentY;
+
+                    const yOffsets = [0, -1, 1]; 
+                    for (let offset of yOffsets) {
+                        let checkY = currentY + offset;
+                        if (checkY >= 0 && checkY < pH && isInk(x, checkY)) {
+                            if (getVThickness(x, checkY) <= maxThickness) {
+                                foundThinInk = true;
+                                bestY = checkY;
+                                break; 
+                            } else {
+                                hitThickInk = true; 
+                            }
+                        }
+                    }
+
+                    if (foundThinInk) {
+                        currentY = bestY;
+                        if (currentGap > 0) {
+                             if (currentRun > 0) segments.push({ run: currentRun, gap: currentGap });
+                             currentRun = 0;
+                             currentGap = 0;
+                        }
+                        currentRun++;
+                        endX = x; 
+                        if (currentY < bounds.minY) bounds.minY = currentY;
+                        if (currentY > bounds.maxY) bounds.maxY = currentY;
+                    } else if (hitThickInk) {
+                        isWalking = false; 
+                    } else {
+                        currentGap++;
+                        if (currentGap > maxPatternGap) {
+                             isWalking = false; 
+                        }
+                    }
+                    x++;
+                }
+                
+                if (currentRun > 0) segments.push({ run: currentRun, gap: 0 });
+                let totalLength = endX - startX + 1;
+                let lineType = classifyLineType(segments);
+                
+                return { length: totalLength, startX, endX, bounds, type: lineType, segments };
+            };
+
+            const walkVerticalPattern = (startX, startY) => {
+                let y = startY;
+                let currentX = startX;
+                let endY = startY;
+                let currentGap = 0;
+                let currentRun = 0;
+                let segments = [];
+                let bounds = { minX: startX, maxX: startX };
+                let isWalking = true;
+
+                while (y <= cropBottom && isWalking) {
+                    let foundThinInk = false;
+                    let hitThickInk = false;
+                    let bestX = currentX;
+
+                    const xOffsets = [0, -1, 1];
+                    for (let offset of xOffsets) {
+                        let checkX = currentX + offset;
+                        if (checkX >= 0 && checkX < pW && isInk(checkX, y)) {
+                            if (getHThickness(checkX, y) <= maxThickness) {
+                                foundThinInk = true;
+                                bestX = checkX;
+                                break;
+                            } else {
+                                hitThickInk = true;
+                            }
+                        }
+                    }
+
+                    if (foundThinInk) {
+                        currentX = bestX;
+                        if (currentGap > 0) {
+                             if (currentRun > 0) segments.push({ run: currentRun, gap: currentGap });
+                             currentRun = 0;
+                             currentGap = 0;
+                        }
+                        currentRun++;
+                        endY = y;
+                        if (currentX < bounds.minX) bounds.minX = currentX;
+                        if (currentX > bounds.maxX) bounds.maxX = currentX;
+                    } else if (hitThickInk) {
+                         isWalking = false;
+                    } else {
+                        currentGap++;
+                        if (currentGap > maxPatternGap) {
+                             isWalking = false; 
+                        }
+                    }
+                    y++;
+                }
+                
+                if (currentRun > 0) segments.push({ run: currentRun, gap: 0 });
+                let totalLength = endY - startY + 1;
+                let lineType = classifyLineType(segments);
+
+                return { length: totalLength, startY, endY, bounds, type: lineType, segments };
+            };
+
+            let hCandidates = [];
+            for (let y = cropTop + marginPx; y <= cropBottom - marginPx; y++) {
+                for (let x = cropLeft + marginPx; x <= cropRight - marginPx; x++) {
+                    if (isInk(x, y) && getVThickness(x, y) <= maxThickness) {
+                        let walk = walkHorizontalPattern(x, y);
+                        // Store smaller fragments for potential merging
+                        if (walk.length >= minHLength * 0.5) {
+                            hCandidates.push({ x: walk.startX, y: walk.bounds.minY, w: walk.length, h: (walk.bounds.maxY - walk.bounds.minY) + 1, semantic_type: walk.type });
+                            x = walk.endX; 
+                        }
+                    }
+                }
+            }
+
+            let mergedH = [...hCandidates];
+            let didMerge = true;
+            let hGapTol = pW * 0.05; 
+            
+            while (didMerge) {
+                didMerge = false;
+                for (let i = 0; i < mergedH.length; i++) {
+                    for (let j = i + 1; j < mergedH.length; j++) {
+                        let m1 = mergedH[i];
+                        let m2 = mergedH[j];
+                        if (Math.abs(m1.y - m2.y) <= maxThickness + 2) {
+                            let dist = Math.max(m1.x, m2.x) - Math.min(m1.x + m1.w, m2.x + m2.w);
+                            if (dist <= hGapTol) {
+                                m1.x = Math.min(m1.x, m2.x);
+                                m1.w = Math.max(m1.x + m1.w, m2.x + m2.w) - m1.x;
+                                m1.y = Math.min(m1.y, m2.y);
+                                m1.h = Math.max(m1.y + m1.h, m2.y + m2.h) - m1.y;
+                                if (m2.semantic_type !== 'solid_line') m1.semantic_type = m2.semantic_type; 
+                                mergedH.splice(j, 1);
+                                didMerge = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (didMerge) break;
+                }
+            }
+            
+            for (let seg of mergedH) {
+                 if (seg.w >= minHLength) {
+                      // Apply Texture Verification logic from v4-5 to ensure we didn't trace a text line
+                      if (!isTextTexture(seg.x, seg.y, seg.w, seg.h, 'h')) {
+                          detectedLines.push({...seg, type: 'horizontal'});
+                      }
+                 }
+            }
+
+            let vCandidates = [];
+            for (let x = cropLeft + marginPx; x <= cropRight - marginPx; x++) {
+                for (let y = cropTop + marginPx; y <= cropBottom - marginPx; y++) {
+                    if (isInk(x, y) && getHThickness(x, y) <= maxThickness) {
+                        let walk = walkVerticalPattern(x, y);
+                        if (walk.length >= minVLength * 0.5) {
+                            vCandidates.push({ x: walk.bounds.minX, y: walk.startY, w: (walk.bounds.maxX - walk.bounds.minX) + 1, h: walk.length, semantic_type: walk.type });
+                            y = walk.endY; 
+                        }
+                    }
+                }
+            }
+
+            let mergedV = [...vCandidates];
+            didMerge = true;
+            let vGapTol = pH * 0.05;
+
+            while (didMerge) {
+                didMerge = false;
+                for (let i = 0; i < mergedV.length; i++) {
+                    for (let j = i + 1; j < mergedV.length; j++) {
+                        let m1 = mergedV[i];
+                        let m2 = mergedV[j];
+                        if (Math.abs(m1.x - m2.x) <= maxThickness + 2) {
+                            let dist = Math.max(m1.y, m2.y) - Math.min(m1.y + m1.h, m2.y + m2.h);
+                            if (dist <= vGapTol) {
+                                m1.y = Math.min(m1.y, m2.y);
+                                m1.h = Math.max(m1.y + m1.h, m2.y + m2.h) - m1.y;
+                                m1.x = Math.min(m1.x, m2.x);
+                                m1.w = Math.max(m1.x + m1.w, m2.x + m2.w) - m1.x;
+                                if (m2.semantic_type !== 'solid_line') m1.semantic_type = m2.semantic_type;
+                                mergedV.splice(j, 1);
+                                didMerge = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (didMerge) break;
+                }
+            }
+
+            for (let seg of mergedV) {
+                 if (seg.h >= minVLength) {
+                      if (!isTextTexture(seg.x, seg.y, seg.w, seg.h, 'v')) {
+                          detectedLines.push({...seg, type: 'vertical'});
+                      }
+                 }
+            }
+
+            // Erasure from image data
+            for (let line of detectedLines) {
+                let ex = Math.max(0, line.x - 2);
+                let ey = Math.max(0, line.y - 2);
+                let ew = line.w + 4;
+                let eh = line.h + 4;
+                for (let y = ey; y < ey + eh && y < pH; y++) {
+                    for (let x = ex; x < ex + ew && x < pW; x++) {
+                        let idx = (y * pW + x) * 4;
+                        if (invertedMode) {
+                            imgDataArray[idx] = 0; imgDataArray[idx+1] = 0; imgDataArray[idx+2] = 0;
+                        } else {
+                            imgDataArray[idx] = 255; imgDataArray[idx+1] = 255; imgDataArray[idx+2] = 255;
+                        }
+                    }
+                }
+            }
+            logStatus(`Semantic Line Engine: Extracted ${detectedLines.length} structural lines.`, "info");
+        }
+
+        function runAutoPreprocessors() {
+            let samples = 0;
+            let darkCount = 0;
+            for (let i = 0; i < imgDataArray.length; i += 240) {
+                let r = imgDataArray[i], g = imgDataArray[i+1], b = imgDataArray[i+2];
+                let gray = 0.299 * r + 0.587 * g + 0.114 * b;
+                samples++;
+                if (gray < 110) darkCount++;
+            }
+            
+            invertedMode = (darkCount / samples) > 0.55;
+            const banner = document.getElementById('adaptiveBanner');
+            if (invertedMode) {
+                banner.textContent = "Auto-Inverted Mode (White text detected)";
+                banner.className = "text-[9px] text-emerald-400 font-mono bg-emerald-950/50 border border-emerald-900/40 rounded px-1.5 py-0.5 inline-block";
+                logStatus("Page detected as INVERTED. Flipping analyzer logic.", "warning");
+            } else {
+                banner.textContent = "Standard Mode Detected";
+                banner.className = "text-[9px] text-slate-400 font-mono bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 inline-block";
+            }
+            banner.classList.remove('hidden');
+
+            cropLeft = 0; cropRight = pW - 1; cropTop = 0; cropBottom = pH - 1;
+
+            if (!invertedMode) {
+                let checkLimitX = Math.floor(pW * 0.15);
+                let checkLimitY = Math.floor(pH * 0.15);
+
+                for (let y = 0; y < checkLimitY; y++) {
+                    let solidBlackCount = 0;
+                    for (let x = 0; x < pW; x++) {
+                        let idx = (y * pW + x) * 4;
+                        let gray = 0.299 * imgDataArray[idx] + 0.587 * imgDataArray[idx+1] + 0.114 * imgDataArray[idx+2];
+                        if (gray < 85) solidBlackCount++;
+                    }
+                    if (solidBlackCount / pW > 0.35) cropTop = y + 1;
+                }
+
+                for (let y = pH - 1; y > pH - 1 - checkLimitY; y--) {
+                    let solidBlackCount = 0;
+                    for (let x = 0; x < pW; x++) {
+                        let idx = (y * pW + x) * 4;
+                        let gray = 0.299 * imgDataArray[idx] + 0.587 * imgDataArray[idx+1] + 0.114 * imgDataArray[idx+2];
+                        if (gray < 85) solidBlackCount++;
+                    }
+                    if (solidBlackCount / pW > 0.35) cropBottom = y - 1;
+                }
+
+                for (let x = 0; x < checkLimitX; x++) {
+                    let solidBlackCount = 0;
+                    for (let y = cropTop; y <= cropBottom; y++) {
+                        let idx = (y * pW + x) * 4;
+                        let gray = 0.299 * imgDataArray[idx] + 0.587 * imgDataArray[idx+1] + 0.114 * imgDataArray[idx+2];
+                        if (gray < 85) solidBlackCount++;
+                    }
+                    let currentHeight = cropBottom - cropTop + 1;
+                    if (solidBlackCount / currentHeight > 0.35) cropLeft = x + 1;
+                }
+
+                for (let x = pW - 1; x > pW - 1 - checkLimitX; x--) {
+                    let solidBlackCount = 0;
+                    for (let y = cropTop; y <= cropBottom; y++) {
+                        let idx = (y * pW + x) * 4;
+                        let gray = 0.299 * imgDataArray[idx] + 0.587 * imgDataArray[idx+1] + 0.114 * imgDataArray[idx+2];
+                        if (gray < 85) solidBlackCount++;
+                    }
+                    let currentHeight = cropBottom - cropTop + 1;
+                    if (solidBlackCount / currentHeight > 0.35) cropRight = x - 1;
+                }
+            }
+        }
+
+        function runPipeline() {
+            if (!currentImage) return;
+
+            const targetRes = 500;
+            scaleFactor = targetRes / originalW;
+            pW = targetRes;
+            pH = Math.floor(originalH * scaleFactor);
+
+            processingCanvas.width = pW;
+            processingCanvas.height = pH;
+            pCtx.drawImage(currentImage, 0, 0, pW, pH);
+            imgDataArray = pCtx.getImageData(0, 0, pW, pH).data;
+
+            runAutoPreprocessors();
+
+            maxDepth = parseInt(document.getElementById('depthSlider').value);
+            minColThick = Math.max(2, Math.floor(parseInt(document.getElementById('colGutterSlider').value) * scaleFactor));
+            minRowThick = Math.max(2, Math.floor(parseInt(document.getElementById('rowGutterSlider').value) * scaleFactor));
+            noiseTol = parseFloat(document.getElementById('damNoiseSlider').value) / 100;
+
+            hierarchicalDams = [];
+            finalBlocks = [];
+            intermediateGroups = [];
+            detectedLines = [];
+            nodeCounter = 0;
+            groupCounter = 0;
+
+            // COMBINED PHASE 1: Semantic Extraction + Texture Verification
+            extractGlobalLines();
+
+            // COMBINED PHASE 2: Adaptive XY-Cut
+            let workW = (cropRight - cropLeft) + 1;
+            let workH = (cropBottom - cropTop) + 1;
+            layoutTreeRoot = sliceRecursive(cropLeft, cropTop, workW, workH, 0);
+
+            finalBlocks = finalBlocks.filter(b => b.density <= 0.85);
+
+            logStatus(`Analysis complete. Formed ${intermediateGroups.length} intermediate structural parent groups and ${finalBlocks.length} content leaf segments.`, "success");
+            
+            drawCanvas();
+            renderNodesSidebar();
+            renderJsonSchema();
+
+            document.getElementById('exportBtn').disabled = false;
+            document.getElementById('copyJsonBtn').disabled = false;
+        }
+
+        function drawCanvas() {
+            if (!currentImage) return;
+            ctx.clearRect(0, 0, mainCanvas.width, mainCanvas.height);
+
+            const showBaseImg = document.getElementById('showImage').checked;
+            const showLines = document.getElementById('showLines').checked;
+            const showDams = document.getElementById('showDams').checked;
+            const showBlocks = document.getElementById('showBlocks').checked;
+            const showGroups = document.getElementById('showGroups').checked;
+            const invScale = 1 / scaleFactor;
+
+            if (showBaseImg) {
+                ctx.globalAlpha = 1.0;
+                ctx.drawImage(currentImage, 0, 0);
+            } else {
+                ctx.fillStyle = invertedMode ? "#0f172a" : "#ffffff";
+                ctx.fillRect(0, 0, mainCanvas.width, mainCanvas.height);
+            }
+
+            // Draw Semantic Crawler lines
+            if (showLines && detectedLines) {
+                ctx.lineWidth = 2;
+                detectedLines.forEach(line => {
+                    let rx = line.x * invScale, ry = line.y * invScale, rw = line.w * invScale, rh = line.h * invScale;
+                    
+                    if (line.semantic_type === 'dotted_line') {
+                        ctx.fillStyle = "rgba(168, 85, 247, 0.4)"; // Purple 500
+                        ctx.strokeStyle = "rgba(147, 51, 234, 0.8)";
+                        ctx.setLineDash([3, 4]);
+                    } else if (line.semantic_type === 'dashed_line') {
+                        ctx.fillStyle = "rgba(234, 179, 8, 0.4)"; // Yellow 500
+                        ctx.strokeStyle = "rgba(202, 138, 4, 0.8)";
+                        ctx.setLineDash([8, 6]);
+                    } else {
+                        ctx.fillStyle = "rgba(244, 63, 94, 0.4)"; // Rose 500
+                        ctx.strokeStyle = "rgba(225, 29, 72, 0.8)"; // Rose 600
+                        ctx.setLineDash([]);
+                    }
+                    
+                    ctx.fillRect(rx, ry, rw, rh);
+                    ctx.strokeRect(rx, ry, rw, rh);
+                    ctx.setLineDash([]); // Always reset
+                });
+            }
+
+            if (showDams) {
+                hierarchicalDams.forEach(d => {
+                    let rx = d.x * invScale, ry = d.y * invScale, rw = d.w * invScale, rh = d.h * invScale;
+                    let opacity = Math.max(0.12, 0.65 - (d.depth * 0.12));
+                    ctx.fillStyle = d.axis === 'v' 
+                        ? `rgba(6, 182, 212, ${opacity})`
+                        : `rgba(99, 102, 241, ${opacity})`;
+                    ctx.fillRect(rx, ry, rw, rh);
+                });
+            }
+
+            if (showGroups) {
+                ctx.lineWidth = 1.5;
+                ctx.setLineDash([4, 4]);
+                intermediateGroups.forEach(g => {
+                    let rx = g.x * invScale, ry = g.y * invScale, rw = g.w * invScale, rh = g.h * invScale;
+                    if (g.id === hoveredGroupKey) {
+                        ctx.strokeStyle = "#fbbf24";
+                        ctx.lineWidth = 2.5;
+                        ctx.fillStyle = "rgba(251, 191, 36, 0.08)";
+                        ctx.fillRect(rx, ry, rw, rh);
+                    } else {
+                        ctx.strokeStyle = "rgba(245, 158, 11, 0.4)";
+                        ctx.lineWidth = 1.5;
+                    }
+                    ctx.strokeRect(rx, ry, rw, rh);
+                });
+                ctx.setLineDash([]);
+            }
+
+            if (showBlocks) {
+                finalBlocks.forEach((b, index) => {
+                    let rx = b.x * invScale, ry = b.y * invScale, rw = b.w * invScale, rh = b.h * invScale;
+                    if (index === hoveredIndex) {
+                        ctx.strokeStyle = "#ec4899";
+                        ctx.fillStyle = "rgba(236, 72, 153, 0.15)";
+                        ctx.lineWidth = 3;
+                    } else {
+                        ctx.strokeStyle = "#8b5cf6";
+                        ctx.fillStyle = "rgba(139, 92, 246, 0.05)";
+                        ctx.lineWidth = 1.5;
+                    }
+                    ctx.fillRect(rx, ry, rw, rh);
+                    ctx.strokeRect(rx, ry, rw, rh);
+                    ctx.fillStyle = "#1e1b4b";
+                    ctx.fillRect(rx + 2, ry + 2, 26, 14);
+                    ctx.fillStyle = "#c084fc";
+                    ctx.font = "bold 9px monospace";
+                    ctx.fillText(`N${b.id.split('_')[1]}`, rx + 4, ry + 12);
+                });
+            }
+        }
+
+        ['showImage', 'showLines', 'showDams', 'showBlocks', 'showGroups'].forEach(id => {
+            document.getElementById(id).addEventListener('change', drawCanvas);
+        });
+
+        function renderNodesSidebar() {
+            const listEl = document.getElementById('nodesList');
+            document.getElementById('leafCountBadge').textContent = finalBlocks.length;
+            listEl.innerHTML = '';
+
+            if (finalBlocks.length === 0) {
+                listEl.innerHTML = `<div class="text-slate-500 italic text-center py-6 text-[11px]">No elements detected yet.</div>`;
+                return;
+            }
+
+            finalBlocks.forEach((b, idx) => {
+                const blockCard = document.createElement('div');
+                blockCard.className = `p-2 rounded-lg border text-xs cursor-pointer transition-all duration-150 ${
+                    idx === hoveredIndex 
+                    ? 'bg-indigo-900/40 border-indigo-500 text-white shadow-md' 
+                    : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:bg-slate-900 hover:border-slate-700'
+                }`;
+
+                const w = Math.round(b.w / scaleFactor);
+                const h = Math.round(b.h / scaleFactor);
+                const parentText = b.parentId ? b.parentId : 'Root Node';
+
+                blockCard.innerHTML = `
+                    <div class="flex justify-between items-center">
+                        <span class="font-extrabold text-indigo-400 font-mono text-[10px]">Leaf #${b.id.split('_')[1]}</span>
+                        <span class="text-[8px] bg-slate-800/80 text-slate-400 px-1 py-0.5 rounded font-mono">${parentText}</span>
+                    </div>
+                    <div class="grid grid-cols-2 gap-1 text-[9px] text-slate-400 mt-1 font-mono">
+                        <div>Size: ${w}x${h}px</div>
+                        <div class="text-right">Ink Density: ${(b.density * 100).toFixed(1)}%</div>
+                    </div>
+                `;
+
+                blockCard.addEventListener('mouseenter', () => {
+                    hoveredIndex = idx;
+                    hoveredGroupKey = b.parentId;
+                    drawCanvas();
+                    blockCard.classList.add('bg-indigo-950', 'border-indigo-500');
+                });
+                blockCard.addEventListener('mouseleave', () => {
+                    hoveredIndex = -1;
+                    hoveredGroupKey = null;
+                    drawCanvas();
+                    blockCard.classList.remove('bg-indigo-950', 'border-indigo-500');
+                });
+                listEl.appendChild(blockCard);
+            });
+        }
+
+        function getJsonPayload() {
+            const invScale = 1 / scaleFactor;
+            const serializeTreeNode = (node) => {
+                if (!node) return null;
+                const rx = Math.round(node.x * invScale);
+                const ry = Math.round(node.y * invScale);
+                const rw = Math.round(node.w * invScale);
+                const rh = Math.round(node.h * invScale);
+                
+                let serialized = {
+                    node_id: node.id,
+                    type: node.type,
+                    bounding_box: [rx, ry, rx + rw, ry + rh],
+                };
+
+                if (node.type === 'leaf') serialized.density_pct = Number((node.density * 100).toFixed(1));
+                else serialized.children = node.children.map(c => serializeTreeNode(c));
+                
+                return serialized;
+            };
+
+            return {
+                page_metadata: {
+                    source_file: currentFileName,
+                    source_width: originalW,
+                    source_height: originalH,
+                    total_leaf_blocks: finalBlocks.length,
+                    total_structural_groups: intermediateGroups.length,
+                    total_global_lines: detectedLines.length,
+                    max_depth: maxDepth
+                },
+                layout_tree: serializeTreeNode(layoutTreeRoot),
+                global_lines: detectedLines.map((l, i) => {
+                    const lx = Math.round(l.x * invScale);
+                    const ly = Math.round(l.y * invScale);
+                    const lw = Math.round(l.w * invScale);
+                    const lh = Math.round(l.h * invScale);
+                    return { 
+                        id: `line_${i}`, 
+                        type: l.type, 
+                        semantic_type: l.semantic_type || 'solid_line', 
+                        bounding_box: [lx, ly, lx + lw, ly + lh] 
+                    };
+                }),
+                content_blocks: finalBlocks.map((b) => {
+                    const x1 = Math.round(b.x * invScale);
+                    const y1 = Math.round(b.y * invScale);
+                    const w = Math.round(b.w * invScale);
+                    const h = Math.round(b.h * invScale);
+                    return {
+                        id: b.id,
+                        parent_group_id: b.parentId,
+                        bounding_box: [x1, y1, x1 + w, y1 + h],
+                        density_pct: Number((b.density * 100).toFixed(1)),
+                        aspect_ratio: Number((w / Math.max(1, h)).toFixed(2))
+                    };
+                }),
+                structural_groups: intermediateGroups.map((g) => {
+                    const x1 = Math.round(g.x * invScale);
+                    const y1 = Math.round(g.y * invScale);
+                    const w = Math.round(g.w * invScale);
+                    const h = Math.round(g.h * invScale);
+                    return {
+                        group_id: g.id,
+                        parent_id: g.parentId,
+                        type: g.type,
+                        bounding_box: [x1, y1, x1 + w, y1 + h],
+                        child_node_ids: g.children.map(c => c.id)
+                    };
+                })
+            };
+        }
+
+        function renderJsonSchema() {
+            const payload = getJsonPayload();
+            document.getElementById('jsonPre').textContent = JSON.stringify(payload, null, 2);
+        }
+
+        function copyTextToClipboard(text) {
+            const textArea = document.createElement("textarea");
+            textArea.value = text;
+            textArea.style.position = "fixed";
+            document.body.appendChild(textArea);
+            textArea.focus();
+            textArea.select();
+            try {
+                if (document.execCommand('copy')) logStatus("Copied JSON layout schema to clipboard.", "success");
+                else logStatus("Failed clipboard copying.", "error");
+            } catch (err) {
+                logStatus("Clipboard access permissions blocked.", "error");
+            }
+            document.body.removeChild(textArea);
+        }
+
+        const copyTrigger = () => { copyTextToClipboard(document.getElementById('jsonPre').textContent); };
+        document.getElementById('copyJsonBtn').addEventListener('click', copyTrigger);
+        document.getElementById('copyJsonBtn2').addEventListener('click', copyTrigger);
+
+        document.getElementById('exportBtn').addEventListener('click', () => {
+            if (finalBlocks.length === 0) return;
+            const payload = getJsonPayload();
+            const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(payload, null, 2));
+            const downloadAnchorNode = document.createElement('a');
+            downloadAnchorNode.setAttribute("href", dataStr);
+            downloadAnchorNode.setAttribute("download", `layout_tree_${currentFileName}.json`);
+            document.body.appendChild(downloadAnchorNode);
+            downloadAnchorNode.click();
+            downloadAnchorNode.remove();
+            logStatus("Downloaded layout tree representation JSON.", "success");
+        });
+
+        imageLoader.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+            currentFileName = file.name.replace(/\.[^/.]+$/, ""); 
+            logStatus(`Reading local file: ${file.name}...`, "info");
+            
+            const reader = new FileReader();
+            reader.onload = (event) => {
+                const img = new Image();
+                img.onload = () => {
+                    currentImage = img;
+                    originalW = img.width; 
+                    originalH = img.height;
+                    mainCanvas.width = originalW; 
+                    mainCanvas.height = originalH;
+                    document.getElementById('canvasDimensionsInfo').textContent = `${originalW} x ${originalH} px`;
+                    document.getElementById('processBtn').disabled = false;
+                    runPipeline();
+                };
+                img.src = event.target.result;
+            };
+            reader.readAsDataURL(file);
+        });
+
+        document.getElementById('processBtn').addEventListener('click', runPipeline);
+
+        mainCanvas.addEventListener('mousemove', (e) => {
+            if (!currentImage || !document.getElementById('showBlocks').checked) return;
+            
+            const rect = mainCanvas.getBoundingClientRect();
+            const scaleX = mainCanvas.width / rect.width;
+            const scaleY = mainCanvas.height / rect.height;
+            const mouseX = (e.clientX - rect.left) * scaleX * scaleFactor;
+            const mouseY = (e.clientY - rect.top) * scaleY * scaleFactor;
+
+            let foundIdx = finalBlocks.findIndex(b => mouseX >= b.x && mouseX <= b.x + b.w && mouseY >= b.y && mouseY <= b.y + b.h);
+
+            if (foundIdx !== hoveredIndex) {
+                hoveredIndex = foundIdx;
+                hoveredGroupKey = hoveredIndex !== -1 ? finalBlocks[hoveredIndex].parentId : null;
+                drawCanvas();
+                highlightSidebarCard(hoveredIndex);
+            }
+
+            if (hoveredIndex !== -1) {
+                const hoveredItem = finalBlocks[hoveredIndex];
+                tooltip.style.display = 'block';
+                let ttX = e.clientX + 15;
+                let ttY = e.clientY + 15;
+                
+                if (ttX + 220 > window.innerWidth) ttX = e.clientX - 235;
+                if (ttY + 140 > window.innerHeight) ttY = e.clientY - 155;
+                
+                tooltip.style.left = `${ttX}px`;
+                tooltip.style.top = `${ttY + window.scrollY}px`;
+
+                const invScale = 1 / scaleFactor;
+                const rw = Math.round(hoveredItem.w * invScale);
+                const rh = Math.round(hoveredItem.h * invScale);
+                const rx = Math.round(hoveredItem.x * invScale);
+                const ry = Math.round(hoveredItem.y * invScale);
+
+                document.getElementById('tt-id').textContent = `Leaf #${hoveredItem.id.split('_')[1]}`;
+                document.getElementById('tt-depth').textContent = hoveredItem.depth;
+                document.getElementById('tt-coords').textContent = `[${rx}, ${ry}, ${rx+rw}, ${ry+rh}]`;
+                document.getElementById('tt-density').textContent = `${(hoveredItem.density * 100).toFixed(1)}%`;
+                document.getElementById('tt-parent').textContent = hoveredItem.parentId ? hoveredItem.parentId : "None";
+            } else {
+                tooltip.style.display = 'none';
+            }
+        });
+
+        mainCanvas.addEventListener('mouseleave', () => { 
+            tooltip.style.display = 'none'; 
+            hoveredIndex = -1;
+            hoveredGroupKey = null;
+            drawCanvas();
+            highlightSidebarCard(-1);
+        });
+
+        function highlightSidebarCard(index) {
+            const listEl = document.getElementById('nodesList');
+            const cards = listEl.children;
+            if (cards.length === 0 || cards[0].classList.contains('italic')) return;
+
+            for (let i = 0; i < cards.length; i++) {
+                if (i === index) {
+                    cards[i].className = "p-2 rounded-lg border text-xs cursor-pointer transition-all duration-150 bg-indigo-900/40 border-indigo-500 text-white shadow-md";
+                    cards[i].scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                } else {
+                    cards[i].className = "p-2 rounded-lg border text-xs cursor-pointer transition-all duration-150 bg-slate-950/80 border-slate-800 text-slate-300 hover:bg-slate-900 hover:border-slate-700";
+                }
+            }
+        }
+
+        function loadSynthesizedLayout() {
+            const templateType = document.getElementById('mockSelect').value;
+            logStatus(`Synthesizing document mockup template (${templateType})...`, "info");
+
+            const mockCanvas = document.createElement('canvas');
+            mockCanvas.width = 1200;
+            mockCanvas.height = 1600;
+            const mCtx = mockCanvas.getContext('2d');
+
+            const isDark = templateType === 'dark';
+            mCtx.fillStyle = isDark ? '#111827' : '#ffffff';
+            mCtx.fillRect(0, 0, mockCanvas.width, mockCanvas.height);
+
+            if (templateType === 'bordered') {
+                mCtx.fillStyle = '#090d16';
+                mCtx.fillRect(0, 0, 1200, 75);
+                mCtx.fillRect(0, 1530, 1200, 70); 
+                mCtx.fillRect(0, 0, 85, 1600); 
+                mCtx.fillRect(1125, 0, 75, 1600); 
+            }
+
+            const textColor = isDark ? '#f3f4f6' : '#1e293b';
+            const subtitleColor = isDark ? '#9ca3af' : '#64748b';
+            const bodyTextColor = isDark ? '#cbd5e1' : '#334155';
+
+            mCtx.fillStyle = textColor;
+            mCtx.textBaseline = 'top';
+
+            mCtx.font = 'bold 38px "Inter", sans-serif';
+            mCtx.fillText("DIVIDE-AND-CONQUER RECURSIVE XY-CUT", 120, 150);
+            
+            mCtx.font = '19px "Inter", sans-serif';
+            mCtx.fillStyle = subtitleColor;
+            mCtx.fillText("Ultimate Layout Parser: Semantic Lines & Adaptive Thresholds", 120, 205);
+
+            mCtx.strokeStyle = isDark ? '#374151' : '#cbd5e1';
+            mCtx.lineWidth = 3;
+            mCtx.beginPath();
+            mCtx.moveTo(120, 240);
+            mCtx.lineTo(1080, 240);
+            mCtx.stroke();
+
+            mCtx.fillStyle = textColor;
+            mCtx.font = 'bold italic 16px "Inter", sans-serif';
+            mCtx.fillText("Abstract—This simulated layout proves the strength of structural recursive groupings.", 120, 270);
+            mCtx.fillText("A central page number blocks the entire page vertical split, forcing horizontal split fallbacks.", 120, 295);
+
+            function drawFakeParagraph(x, y, w, lines, h = 13, gap = 8) {
+                mCtx.fillStyle = bodyTextColor;
+                for (let i = 0; i < lines; i++) {
+                    let wFactor = (i === lines - 1) ? 0.45 + Math.random() * 0.45 : 1.0;
+                    let currentX = x;
+                    let endX = x + (w * wFactor);
+                    while (currentX < endX) {
+                        let wordLen = 20 + Math.random() * 40;
+                        if (currentX + wordLen > endX) wordLen = endX - currentX;
+                        mCtx.fillRect(currentX, y + (i * (h + gap)), wordLen, h);
+                        currentX += wordLen + 8;
+                    }
+                }
+            }
+
+            // Dotted Line
+            mCtx.fillStyle = isDark ? '#6b7280' : '#64748b';
+            for (let i = 0; i < 90; i++) {
+                mCtx.fillRect(120 + (i * 10), 340, 4, 2);
+            }
+
+            mCtx.fillStyle = textColor;
+            mCtx.font = 'bold 18px "Inter", sans-serif';
+            mCtx.fillText("1. INTRODUCTION", 120, 360);
+            drawFakeParagraph(120, 395, 450, 15);
+
+            mCtx.fillStyle = textColor;
+            mCtx.fillText("2. CORE PIPELINE STATE", 630, 360);
+            drawFakeParagraph(630, 395, 450, 11);
+
+            mCtx.fillStyle = isDark ? '#1f2937' : '#f1f5f9';
+            mCtx.fillRect(630, 650, 450, 100);
+            mCtx.strokeStyle = isDark ? '#4b5563' : '#cbd5e1';
+            mCtx.strokeRect(630, 650, 450, 100);
+
+            mCtx.fillStyle = textColor;
+            mCtx.font = 'bold 20px "Inter", sans-serif';
+            mCtx.fillText("— Section Page 3 —", 495, 850);
+            
+            // Dashed Line surrounding page number
+            for (let i = 0; i < 6; i++) {
+                 mCtx.fillRect(120 + (i * 30), 858, 20, 3);
+            }
+            for (let i = 0; i < 6; i++) {
+                 mCtx.fillRect(720 + (i * 30), 858, 20, 3);
+            }
+
+            mCtx.fillText("3. RECURSIVE GROUPING", 120, 930);
+            drawFakeParagraph(120, 965, 450, 16);
+
+            mCtx.fillText("4. ROBUST LAYOUT TREE", 630, 930);
+            drawFakeParagraph(630, 965, 450, 16);
+
+            const img = new Image();
+            img.onload = () => {
+                currentImage = img;
+                originalW = img.width; 
+                originalH = img.height;
+                mainCanvas.width = originalW; 
+                mainCanvas.height = originalH;
+                document.getElementById('canvasDimensionsInfo').textContent = `${originalW} x ${originalH} px`;
+                document.getElementById('processBtn').disabled = false;
+                logStatus("Template generated successfully. Analyzing layout...", "info");
+                runPipeline();
+            };
+            img.src = mockCanvas.toDataURL();
+            currentFileName = "template_" + templateType;
+        }
+
+        window.onload = function() {
+            loadSynthesizedLayout();
+        };
+
+    </script>
+</body>
+</html>
