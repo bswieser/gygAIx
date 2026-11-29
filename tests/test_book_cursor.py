@@ -133,6 +133,59 @@ class TestBookCursorRegressions(unittest.TestCase):
             self.assertIn("assets/p-42_block_28.webp", res["content"])
             self.assertTrue((Path(td) / "p-42_block_28.webp").exists())
 
+    def test_artwork_encoder_produces_non_truncated_diffusion_prompt(self):
+        """Regression for truncated 120-char generic image alt text: artwork emits rich diffusion-ready spec."""
+        structured_reply = json.dumps(
+            {
+                "title": "Three Henchmen Examining a Longsword",
+                "art_style": "1979 B&W pen-and-ink line illustration with fine cross-hatching on aged matte paper.",
+                "composition": "Horizontal medium shot vignette with white margins, three figures arranged left to right.",
+                "subjects": "Left: a dark-skinned man in a skullcap leaning forward. Center-right: a bearded fighter holding an ornate broadsword horizontally while a robed woman beside him inspects the blade.",
+                "setting_and_lighting": "Sparse tavern table interior with crisp directional ink shading and stark black-and-white contrast.",
+                "text_and_signature": "none",
+                "diffusion_prompt": "1979 vintage AD&D black-and-white pen-and-ink line art illustration with detailed cross-hatching, medium horizontal vignette shot of three medieval fantasy companions examining a broadsword...",
+            }
+        )
+
+        class ArtVLM:
+            def __init__(self, reply: str):
+                self.reply = reply
+                self.calls = 0
+
+            def is_reachable(self): return True
+            def resolve_model(self, p, fb): return p
+            def chat(self, *args, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return json.dumps({"visual_type": "artwork", "map_style": "none", "has_numbered_rooms": False})
+                return self.reply
+
+        with tempfile.TemporaryDirectory() as td:
+            hi = Image.new("RGB", (600, 600), (255, 255, 255))
+            blk = {"id": "block_3", "role": "illustration", "meta": {"highres_bbox": [40, 40, 400, 260]}}
+            dec = DivideAndConquerDecoder(DecoderConfig(dry_run=False), client=ArtVLM(structured_reply))
+            dec.online = True
+            res = dec.decode_block(hi, blk, {"breadcrumb_str": "HENCHMEN"}, Path(td), "p-37")
+            self.assertTrue(res["content"].startswith("![Three Henchmen Examining a Longsword](assets/p-37_block_3.webp)"))
+            self.assertIn("**Style & Medium:**", res["content"])
+            self.assertIn("> **Diffusion Prompt:** 1979 vintage AD&D", res["content"])
+            self.assertEqual(res["structured_visual"]["title"], "Three Henchmen Examining a Longsword")
+            self.assertTrue(res["diffusion_prompt"].startswith("1979 vintage AD&D"))
+
+            # Plain-text fallback must trim title at word boundary (never mid-word) and keep full body text
+            long_plain = (
+                "This black and white illustration depicts three medieval adventurers inspecting a broadsword "
+                "inside a dimly lit stone chamber with intricate pen-and-ink hatching throughout the scene."
+            )
+            dec_fb = DivideAndConquerDecoder(DecoderConfig(dry_run=False), client=ArtVLM(long_plain))
+            dec_fb.online = True
+            res_fb = dec_fb.decode_block(hi, blk, {"breadcrumb_str": "HENCHMEN"}, Path(td), "p-37")
+            alt_text = res_fb["content"].splitlines()[0]
+            self.assertTrue(alt_text.startswith("!["))
+            self.assertNotIn("resembling a st", alt_text)
+            # Full plain-text description must appear below the image
+            self.assertIn(long_plain, res_fb["content"])
+
     def test_piecewise_page_anchors_and_corrupt_offset_guard(self):
         bmap = {
             "page_offset": -1,

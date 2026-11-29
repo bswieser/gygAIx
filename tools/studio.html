@@ -193,6 +193,29 @@
     border: 1px solid var(--border); background: var(--panel2); margin-bottom: 6px; cursor: pointer;
   }
   .corpus-opt:hover { border-color: var(--accent); }
+  .modal-card.wide {
+    width: 960px; max-width: 95vw; max-height: 92vh; overflow-y: auto;
+  }
+  .recreate-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 10px;
+  }
+  .recreate-img-box {
+    background: #070b14; border: 1px solid var(--border); border-radius: 8px;
+    min-height: 240px; max-height: 360px; display: flex; align-items: center; justify-content: center;
+    overflow: hidden; padding: 6px; position: relative;
+  }
+  .recreate-img-box img { max-width: 100%; max-height: 344px; object-fit: contain; border-radius: 4px; }
+  .preset-chip {
+    font-size: 10.5px; padding: 3px 8px; border-radius: 999px; background: #1e293b;
+    border: 1px solid #334155; color: #cbd5e1; cursor: pointer;
+  }
+  .preset-chip:hover { border-color: var(--accent); color: #fff; background: #1e1b4b; }
+  .recreate-alert {
+    padding: 8px 10px; border-radius: 6px; font-size: 11.5px; line-height: 1.45; margin-top: 8px;
+  }
+  .recreate-alert.err { background: #3b1114; border: 1px solid #dc2626; color: #fecaca; }
+  .recreate-alert.ok  { background: #052e16; border: 1px solid #10b981; color: #a7f3d0; }
+  .recreate-alert.info { background: #172554; border: 1px solid #3b82f6; color: #bfdbfe; }
 </style>
 </head>
 <body>
@@ -202,6 +225,7 @@
     <span>D&amp;D Book Ingestion Studio</span>
     <span class="pill" id="ollamaPill"><span class="dot" id="ollamaDot"></span><span id="ollamaLabel">Ollama...</span></span>
     <span class="pill" id="embedPill"><span class="dot" id="embedDot"></span><span id="embedLabel">768-d...</span></span>
+    <span class="pill" id="ambientPill" onclick="toggleAmbientLayout()" style="cursor:pointer;" title="Ambient background CPU layout heuristic for unprocessed RAW pages (yields automatically when busy). Click to pause/resume."><span class="dot on" id="ambientDot"></span><span id="ambientLabel">Ambient: Idle</span></span>
   </div>
 
   <div class="controls">
@@ -329,7 +353,7 @@
     </div>
 
     <div class="tab-body" id="tab-raw">
-      <textarea class="md-raw" id="mdRaw" readonly></textarea>
+      <textarea class="md-raw" id="mdRaw" placeholder="Edit full-page Markdown directly and click Save Edits..."></textarea>
     </div>
 
     <div class="tab-body" id="tab-map">
@@ -382,6 +406,146 @@
   </div>
 </div>
 
+<div class="modal-backdrop" id="recreateModal">
+  <div class="modal-card wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border-bottom:1px solid var(--border);padding-bottom:8px;">
+      <div>
+        <div style="font-size:15px;font-weight:700;color:#fff;">Test Recreate Artwork <span id="recreateBlockLbl" style="font-family:Consolas,monospace;color:#818cf8;font-size:12px;"></span></div>
+        <div style="font-size:11px;color:var(--muted);">Send the block's diffusion prompt verbatim, or rewrite the style (e.g., line art &rarr; photorealistic) via gemma4 before generating.</div>
+      </div>
+      <button onclick="closeRecreateModal()">Close</button>
+    </div>
+
+    <div class="recreate-grid">
+      <!-- Left: Original + Prompt Mode & Editor -->
+      <div>
+        <div class="pane-title" style="margin-bottom:5px;">Original Extracted Asset</div>
+        <div class="recreate-img-box" id="recreateOrigBox">
+          <span style="color:var(--muted);">No extracted image</span>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:6px;margin-top:10px;">
+          <span class="pane-title">Mode:</span>
+          <button id="btnRecModeVerbatim" class="active-mode" onclick="setRecreateMode('verbatim')">Verbatim</button>
+          <button id="btnRecModeMod" onclick="setRecreateMode('modified')">Prompt Mod (Style Rewrite)</button>
+          <button onclick="resetRecreatePrompt()" style="margin-left:auto;font-size:11px;padding:3px 8px;">Reset Verbatim</button>
+        </div>
+
+        <div id="recreateModPanel" style="display:none;margin-top:8px;padding:8px;background:var(--panel2);border:1px solid var(--border);border-radius:6px;">
+          <div style="font-size:11px;color:var(--muted);margin-bottom:5px;">Quick style transforms (click or type your own):</div>
+          <div id="recreatePresetChips" style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:7px;"></div>
+          <div style="display:flex;gap:6px;">
+            <input type="text" id="recreateModInput" placeholder="e.g. line art -> photorealistic dark fantasy film still" style="flex:1;">
+            <button id="btnApplyPromptMod" class="primary" onclick="applyRecreatePromptMod()">Apply Mod</button>
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;margin-bottom:4px;">
+          <span class="pane-title">Final Diffusion Prompt</span>
+          <button onclick="copyRecreatePrompt()" style="font-size:11px;padding:2px 8px;">Copy Prompt</button>
+        </div>
+        <textarea id="recreatePromptBox" style="width:100%;min-height:125px;background:#070b14;color:#f3f4f6;border:1px solid #374151;border-radius:6px;padding:8px;font-family:Consolas,monospace;font-size:11.5px;resize:vertical;"></textarea>
+      </div>
+
+      <!-- Right: Diffusion Backend Controls + Output Preview -->
+      <div>
+        <div class="pane-title" style="margin-bottom:5px;">Diffusion Model Settings</div>
+        <div style="background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:8px 10px;display:grid;grid-template-columns:1fr 1fr;gap:7px;font-size:11px;">
+          <label style="display:flex;flex-direction:column;gap:3px;">Backend
+            <select id="recreateBackend" onchange="onRecreateBackendChange()">
+              <option value="a1111" selected>Draw Things / A1111 / Forge (/sdapi/v1/txt2img)</option>
+              <option value="comfyui">ComfyUI (/prompt)</option>
+              <option value="openai">OpenAI-Compatible (/v1/images/generations)</option>
+              <option value="ollama">Ollama (/api/generate)</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;">Model (blank = active loaded)
+            <input type="text" id="recreateModel" value="" placeholder="blank = active Draw Things model" list="recreateModelHints">
+            <datalist id="recreateModelHints">
+              <option value=""></option>
+              <option value="flux_2_klein_4b_q8p.ckpt"></option>
+              <option value="x/flux2-klein:latest"></option>
+              <option value="x/z-image-turbo:latest"></option>
+            </datalist>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;grid-column:1 / -1;">Endpoint URL
+            <input type="text" id="recreateUrl" value="http://192.168.0.9:7860">
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;">Size
+            <select id="recreateSize">
+              <option value="512x512">512 &times; 512 (Fast)</option>
+              <option value="768x768" selected>768 &times; 768 (Balanced)</option>
+              <option value="1024x768">1024 &times; 768 (Landscape)</option>
+              <option value="768x1024">768 &times; 1024 (Portrait)</option>
+              <option value="1024x1024">1024 &times; 1024 (HD)</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;">API Key (optional)
+            <input type="password" id="recreateApiKey" placeholder="Bearer token if needed">
+          </label>
+        </div>
+
+        <div style="display:flex;gap:8px;margin-top:8px;align-items:center;">
+          <button id="btnRunRecreate" class="primary" style="flex:1;padding:7px 12px;" onclick="runRecreateImage()">Recreate Image</button>
+        </div>
+
+        <div class="pane-title" style="margin-top:10px;margin-bottom:5px;">Recreated Output</div>
+        <div class="recreate-img-box" id="recreateOutBox">
+          <span style="color:var(--muted);">Click <b>Recreate Image</b> to generate a side-by-side preview.</span>
+        </div>
+        <div id="recreateApproveBar" style="display:none;margin-top:8px;padding:8px 10px;background:#052e16;border:1px solid #059669;border-radius:6px;align-items:center;gap:6px;flex-wrap:wrap;">
+          <input type="text" id="recreateApproveLabel" placeholder="Label e.g. Photorealistic" style="flex:1;min-width:120px;">
+          <label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;color:#a7f3d0;">
+            <input type="checkbox" id="chkApproveSetActive" checked> Set Active in MD
+          </label>
+          <button id="btnApproveVariant" class="ok" onclick="approveCurrentRecreation()">&#10003; Approve Alternate</button>
+        </div>
+        <div id="recreateStatus"></div>
+      </div>
+    </div>
+
+    <div style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px;">
+      <div class="pane-title" style="margin-bottom:6px;">Approved Image Variants for Markdown (Click to Select Active)</div>
+      <div id="recreateVariantsList" style="display:flex;gap:8px;flex-wrap:wrap;align-items:stretch;"></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="mapRedrawModal">
+  <div class="modal-card wide" style="width:1120px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border-bottom:1px solid var(--border);padding-bottom:8px;">
+      <div>
+        <div style="font-size:15px;font-weight:700;color:#fff;">Map Spec — Test Redraw Comparison <span id="mapRedrawBlockLbl" style="font-family:Consolas,monospace;color:#84cc16;font-size:12px;"></span></div>
+        <div id="mapRedrawStats" style="font-size:11px;color:var(--muted);">Comparing original scanned map vs. pure-JSON Map Spec redraw (no image input).</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;color:#cbd5e1;">
+          <input type="checkbox" id="chkMapRedrawFsm" checked onchange="refreshMapRedrawSvg()"> Show FSM Overlay
+        </label>
+        <button onclick="toggleMapRedrawJson()" style="font-size:11px;">Toggle JSON Spec</button>
+        <button onclick="closeMapRedrawModal()">Close</button>
+      </div>
+    </div>
+
+    <div class="recreate-grid" style="margin-top:12px;">
+      <div>
+        <div class="pane-title" style="margin-bottom:5px;">Original Scanned Map</div>
+        <div class="recreate-img-box" id="mapRedrawOrigBox" style="min-height:420px;max-height:66vh;">
+          <span style="color:var(--muted);">Loading original...</span>
+        </div>
+      </div>
+      <div>
+        <div class="pane-title" style="margin-bottom:5px;">Redrawn Purely From Saved Map Spec JSON</div>
+        <div class="recreate-img-box" id="mapRedrawSvgBox" style="min-height:420px;max-height:66vh;overflow:auto;">
+          <span style="color:var(--muted);">Rendering SVG from Map Spec...</span>
+        </div>
+      </div>
+    </div>
+
+    <pre id="mapRedrawJsonPre" style="display:none;margin-top:10px;max-height:240px;overflow:auto;background:#070b14;border:1px solid var(--border);border-radius:6px;padding:8px;font-family:Consolas,monospace;font-size:11px;color:#a5f3fc;"></pre>
+  </div>
+</div>
+
 <script>
 const ROLE_COLORS = {
   paragraph: "#3b82f6",
@@ -418,6 +582,8 @@ let state = {
   moveDrag: null,        // { blk, startPt, origBbox, moved }
   dirtyLayout: false,
   lastJobRunning: false,
+  ambientEnabled: true,
+  lastAmbientProcessed: 0,
   decodeQueue: [],       // FIFO queue of { bookId, page, blockId } (blockId=null for full page)
   decodeActive: null,    // Currently running queue item
 };
@@ -473,6 +639,33 @@ async function refreshStatus() {
     const embHost = (s.embedder_url || "localhost").replace(/^https?:\/\//, "").split(":")[0];
     eLbl.textContent = s.embedder_online ? `Embed: ${embHost} (768-d)` : "Embed Offline";
 
+    // Ambient background layout pill + live sidebar badge refresh (never touches open canvas!)
+    const amb = s.ambient;
+    if (amb) {
+      state.ambientEnabled = !!amb.enabled;
+      const aDot = document.getElementById("ambientDot");
+      const aLbl = document.getElementById("ambientLabel");
+      if (!amb.enabled) {
+        aDot.className = "dot";
+        aLbl.textContent = "Ambient: Off";
+      } else if (amb.state === "working") {
+        aDot.className = "dot busy";
+        aLbl.textContent = `Ambient: ${amb.book_id} p-${amb.current_page} (${amb.remaining_in_book} left)`;
+      } else if (amb.state === "yielding") {
+        aDot.className = "dot";
+        aLbl.textContent = "Ambient: Yielding";
+      } else {
+        aDot.className = "dot on";
+        aLbl.textContent = "Ambient: Ready";
+      }
+      if (amb.processed_session > state.lastAmbientProcessed) {
+        state.lastAmbientProcessed = amb.processed_session;
+        if (state.bookId && (!amb.book_id || amb.book_id === state.bookId) && !s.job?.running) {
+          await loadBookPages(state.bookId);
+        }
+      }
+    }
+
     const j = s.job;
     const pct = j.total > 0 ? Math.round((j.completed / j.total) * 100) : 0;
     document.getElementById("jobProgress").style.width = `${pct}%`;
@@ -498,13 +691,31 @@ async function refreshStatus() {
     if (state.lastJobRunning && !j.running && state.bookId) {
       await loadBookMapAndGlossary(state.bookId);
       await loadBookPages(state.bookId);
-      await loadPage(state.currentPage);
+      // NEVER clobber unsaved user box edits or an active draw/drag gesture on the current page!
+      const userEditing = state.dirtyLayout || state.resize || state.moveDrag || state.dragStart;
+      if (!userEditing) {
+        await loadPage(state.currentPage);
+      }
     } else if (j.running && state.bookId && j.book_id === state.bookId) {
       await loadBookPages(state.bookId);
     }
     state.lastJobRunning = j.running;
   } catch (e) {
     console.warn(e);
+  }
+}
+
+async function toggleAmbientLayout() {
+  try {
+    const res = await api("/api/ambient/toggle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: !state.ambientEnabled }),
+    });
+    state.ambientEnabled = !!res.ambient?.enabled;
+    await refreshStatus();
+  } catch (e) {
+    console.warn("Ambient toggle failed:", e);
   }
 }
 
@@ -736,6 +947,20 @@ async function loadPage(pnum) {
   const data = await api(`/api/books/${state.bookId}/page/${pnum}`);
   state.pageData = data;
   const meta = data.layout.page_metadata;
+
+  // Immediately sync sidebar badge (e.g. RAW -> LAID + ROT/TBL/ART tags) from the freshly loaded page!
+  const pEntry = state.pages.find(p => p.pdf_page === pnum);
+  if (pEntry) {
+    const blks = data.layout.blocks || [];
+    pEntry.status = data.decoded ? "decoded" : "laid_out";
+    pEntry.rot_deg = meta.body_rotation_deg || 0;
+    pEntry.block_count = meta.total_reading_blocks || 0;
+    pEntry.has_art = blks.some(b => ["illustration", "diagram", "map"].includes(b.role));
+    pEntry.has_tables = blks.some(b => b.role === "table");
+    if (data.decoded && data.decoded.printed_page != null) pEntry.printed_page = data.decoded.printed_page;
+    if (data.review?.status) pEntry.review_status = data.review.status;
+    renderPageList();
+  }
   document.getElementById("canvasTitle").textContent = `${state.bookId.toUpperCase()} / p-${pnum} (${meta.source_width}x${meta.source_height})`;
   const ptb = document.getElementById("pageTypeBadge");
   ptb.textContent = `${meta.page_type} | rot=${meta.body_rotation_deg}°`;
@@ -978,7 +1203,7 @@ window.addEventListener("mouseup", () => {
     state.dragCur = null;
     if (x2 - x1 > 10 && y2 - y1 > 8) {
       const blocks = state.pageData.layout.blocks;
-      const newId = `block_user_${Date.now() % 10000}`;
+      const newId = `block_user_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
       const maxOrd = Math.max(0, ...blocks.map(b => b.reading_order || 0));
       blocks.push({
         id: newId, role: "paragraph", bbox: [x1, y1, x2, y2],
@@ -1048,6 +1273,9 @@ function renderInspector() {
   const blk = state.pageData.layout.blocks.find(b => b.id === selId);
   if (!blk) return;
 
+  const isVisual = ["illustration", "diagram", "map"].includes(blk.role);
+  const decMatch = (state.pageData?.decoded?.blocks || []).find(b => b.id.endsWith(`:${blk.id}`));
+  const isMap = blk.role === "map" || decMatch?.role === "map" || decMatch?.visual_type === "map";
   const opts = ALL_ROLES.map(r => `<option value="${r}" ${r === blk.role ? "selected" : ""}>${r}</option>`).join("");
   el.innerHTML = `
     <span style="font-family:Consolas,monospace;color:#f472b6;font-weight:700;">${blk.id}</span>
@@ -1055,6 +1283,8 @@ function renderInspector() {
     <button onclick="shiftBlockOrder(-1)" title="Move earlier in reading order">&uarr; Order</button>
     <button onclick="shiftBlockOrder(1)" title="Move later in reading order">&darr; Order</button>
     <button class="primary" onclick="redecodeSelectedBlock()">Re-Decode Block</button>
+    ${isMap ? `<button class="warn" onclick="openMapRedrawModal('${blk.id}')" title="Compare original map scan vs. pure-JSON Map Spec SVG redraw">Test Redraw</button>` : ""}
+    ${isVisual ? `<button class="ok" onclick="openRecreateModal('${blk.id}')" title="Test-recreate this artwork with a diffusion model & approve alternates">Test Recreate</button>` : ""}
     <button class="danger" onclick="deleteSelectedBlock()">Delete</button>
     ${state.dirtyLayout ? `<button class="ok" onclick="saveLayoutEdits()">Save Layout</button>` : ""}
   `;
@@ -1121,23 +1351,31 @@ async function saveLayoutEdits() {
   const pnum = state.currentPage;
   const printedVal = document.getElementById("printedPageInput").value;
   const reviewStatus = document.getElementById("reviewStatusSelect").value;
-  const res = await api(`/api/books/${state.bookId}/page/${pnum}/layout`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      blocks: state.pageData.layout.blocks,
-      printed_page: printedVal ? parseInt(printedVal, 10) : null,
-      review_status: reviewStatus,
-    })
-  });
-  state.pageData.layout = res.layout;
-  if (res.decoded) state.pageData.decoded = res.decoded;
-  state.pageData.markdown = res.markdown;
-  state.dirtyLayout = false;
-  drawCanvas();
-  renderInspector();
-  renderRightPane();
-  await loadBookPages(state.bookId);
+  try {
+    const res = await api(`/api/books/${state.bookId}/page/${pnum}/layout`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        blocks: state.pageData.layout.blocks,
+        printed_page: printedVal ? parseInt(printedVal, 10) : null,
+        review_status: reviewStatus,
+      })
+    });
+    if (state.currentPage === pnum) {
+      state.pageData.layout = res.layout;
+      if (res.decoded) state.pageData.decoded = res.decoded;
+      state.pageData.markdown = res.markdown;
+      state.dirtyLayout = false;
+      drawCanvas();
+      renderInspector();
+      renderRightPane();
+    }
+    document.getElementById("jobLatestLog").textContent =
+      `Saved layout for p-${pnum} (${(res.layout?.blocks || []).length} blocks).`;
+    await loadBookPages(state.bookId);
+  } catch (e) {
+    alert(`Save Layout failed on p-${pnum}: ${e.message}`);
+  }
 }
 
 function updateQueueBanner() {
@@ -1362,10 +1600,24 @@ function renderRightPane() {
     card.className = "blk-card" + (state.selectedIds.has(shortId) ? " sel" : "");
     card.dataset.shortId = shortId;
     const col = ROLE_COLORS[b.role] || "#94a3b8";
+    const isVis = ["illustration", "diagram", "map"].includes(b.role);
+    const isMapBlk = b.role === "map" || b.visual_type === "map";
+    const variants = b.asset_variants || [];
+    const activeVid = b.active_asset_id || "original";
+    const varSelectHtml = variants.length > 1
+      ? `<select style="padding:1px 5px;font-size:10px;max-width:130px;" onclick="event.stopPropagation()" onchange="selectAssetVariant('${b.id}', this.value)" title="Select which approved image renders in Markdown">` +
+        variants.map(v => `<option value="${esc(v.id)}" ${v.id === activeVid ? "selected" : ""}>${esc(v.label)}</option>`).join("") +
+        `</select>`
+      : "";
     card.innerHTML = `
       <div class="blk-card-head">
         <span><b style="color:${col}">#${b.reading_order} [${b.role}]</b> <span style="color:var(--muted);font-family:Consolas,monospace;">${shortId}</span>${b.stitched_from ? ' <span class="tag laid_out">STITCHED</span>' : ""}${b.human_edited ? ' <span class="tag ver">EDITED</span>' : ""}</span>
-        <button style="padding:2px 6px;font-size:10px;" onclick="selectAndRedecode('${shortId}')">Re-OCR</button>
+        <span style="display:flex;gap:4px;align-items:center;">
+          ${varSelectHtml}
+          ${isMapBlk ? `<button class="warn" style="padding:2px 6px;font-size:10px;" onclick="event.stopPropagation();openMapRedrawModal('${shortId}')">Test Redraw</button>` : ""}
+          ${isVis ? `<button class="ok" style="padding:2px 6px;font-size:10px;" onclick="event.stopPropagation();openRecreateModal('${shortId}')">Recreate</button>` : ""}
+          <button style="padding:2px 6px;font-size:10px;" onclick="event.stopPropagation();selectAndRedecode('${shortId}')">Re-OCR</button>
+        </span>
       </div>
       <textarea data-id="${b.id}">${b.content || ""}</textarea>
     `;
@@ -1540,12 +1792,15 @@ document.getElementById("btnSaveAll").onclick = async () => {
     document.querySelectorAll("#blockEditorList textarea").forEach(ta => {
       editedBlocks.push({ id: ta.dataset.id, content: ta.value });
     });
+    const rawMdEl = document.getElementById("mdRaw");
+    const rawEdited = rawMdEl && rawMdEl.value !== (state.pageData.markdown || "");
     const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/content`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         blocks: editedBlocks,
         printed_page: printedVal ? parseInt(printedVal, 10) : null,
+        polished_markdown: rawEdited ? rawMdEl.value : null,
         review_status: reviewStatus,
       })
     });
@@ -1628,6 +1883,415 @@ async function runSearch() {
       <div class="md-view">${simpleMarkdownToHtml(h.content_markdown.slice(0, 900), state.bookId)}</div>
     `;
     box.appendChild(card);
+  }
+}
+
+// ============================================================
+// Test Recreate Artwork Modal (Verbatim vs. Prompt Mod)
+// ============================================================
+const recreateState = {
+  blockId: null,
+  basePrompt: "",
+  mode: "verbatim",
+  presetsLoaded: false,
+  lastFilename: null,
+};
+
+function loadRecreatePrefs() {
+  try {
+    const raw = localStorage.getItem("gygaix_recreate_prefs");
+    if (!raw) return;
+    const p = JSON.parse(raw);
+    if (p.backend) document.getElementById("recreateBackend").value = p.backend;
+    if (p.url) document.getElementById("recreateUrl").value = p.url;
+    if (p.model) document.getElementById("recreateModel").value = p.model;
+    if (p.size) document.getElementById("recreateSize").value = p.size;
+  } catch (_) {}
+}
+
+function saveRecreatePrefs() {
+  try {
+    localStorage.setItem("gygaix_recreate_prefs", JSON.stringify({
+      backend: document.getElementById("recreateBackend").value,
+      url: document.getElementById("recreateUrl").value.trim(),
+      model: document.getElementById("recreateModel").value.trim(),
+      size: document.getElementById("recreateSize").value,
+    }));
+  } catch (_) {}
+}
+
+function onRecreateBackendChange() {
+  const b = document.getElementById("recreateBackend").value;
+  const urlEl = document.getElementById("recreateUrl");
+  const modEl = document.getElementById("recreateModel");
+  if (b === "ollama") {
+    urlEl.value = "http://192.168.0.9:11434";
+    modEl.value = "x/flux2-klein:latest";
+  } else if (b === "openai") {
+    urlEl.value = "http://192.168.0.9:8080";
+    modEl.value = "flux2-klein";
+  } else if (b === "a1111") {
+    urlEl.value = "http://192.168.0.9:7860";
+    modEl.value = "";
+  } else if (b === "comfyui") {
+    urlEl.value = "http://192.168.0.9:8188";
+    modEl.value = "flux1-schnell-fp8.safetensors";
+  }
+  saveRecreatePrefs();
+}
+
+function extractClientPrompt(blk) {
+  if (!blk) return "";
+  if (blk.diffusion_prompt && blk.diffusion_prompt.trim()) return blk.diffusion_prompt.trim();
+  if (blk.structured_visual?.diffusion_prompt) return blk.structured_visual.diffusion_prompt.trim();
+  const c = blk.content || "";
+  const m = c.match(/>\s*\*\*Diffusion Prompt:\*\*\s*(.+)/i);
+  if (m) return m[1].trim();
+  if (blk.description && blk.description.trim()) return blk.description.trim();
+  return c.replace(/!\[(.*?)\]\([^)]+\)/g, "$1").trim();
+}
+
+async function openRecreateModal(shortId) {
+  if (!state.pageData) return;
+  const decBlocks = state.pageData.decoded?.blocks || [];
+  const blk = decBlocks.find(b => b.id === shortId || b.id.endsWith(`:${shortId}`));
+  if (!blk) {
+    alert("Decode this artwork block first so it has a diffusion prompt.");
+    return;
+  }
+
+  recreateState.blockId = blk.id;
+  recreateState.basePrompt = extractClientPrompt(blk);
+  recreateState.lastFilename = null;
+
+  document.getElementById("recreateBlockLbl").textContent = `(${blk.id})`;
+  document.getElementById("recreatePromptBox").value = recreateState.basePrompt;
+  document.getElementById("recreateStatus").innerHTML = "";
+  document.getElementById("recreateApproveBar").style.display = "none";
+  document.getElementById("recreateOutBox").innerHTML =
+    `<span style="color:var(--muted);">Click <b>Recreate Image</b> to generate a side-by-side preview.</span>`;
+
+  const origBox = document.getElementById("recreateOrigBox");
+  const origAssetPath = blk.original_asset_path || blk.asset_path;
+  if (origAssetPath) {
+    const fname = origAssetPath.split("/").pop();
+    origBox.innerHTML = `<img src="/api/books/${state.bookId}/assets/${fname}" alt="Original artwork">`;
+  } else {
+    origBox.innerHTML = `<span style="color:var(--muted);">No extracted WebP asset found for this block.</span>`;
+  }
+  renderRecreateVariantsStrip(blk);
+
+  loadRecreatePrefs();
+  setRecreateMode("verbatim");
+
+  if (!recreateState.presetsLoaded) {
+    try {
+      const res = await api("/api/recreate/presets");
+      const wrap = document.getElementById("recreatePresetChips");
+      wrap.innerHTML = "";
+      for (const p of res.presets || []) {
+        const chip = document.createElement("button");
+        chip.className = "preset-chip";
+        chip.textContent = p.label;
+        chip.title = p.instruction;
+        chip.onclick = () => {
+          document.getElementById("recreateModInput").value = p.instruction;
+        };
+        wrap.appendChild(chip);
+      }
+      recreateState.presetsLoaded = true;
+    } catch (_) {}
+  }
+
+  document.getElementById("recreateModal").classList.add("open");
+}
+
+function closeRecreateModal() {
+  document.getElementById("recreateModal").classList.remove("open");
+}
+
+function setRecreateMode(mode) {
+  recreateState.mode = mode;
+  document.getElementById("btnRecModeVerbatim").classList.toggle("active-mode", mode === "verbatim");
+  document.getElementById("btnRecModeMod").classList.toggle("active-mode", mode === "modified");
+  document.getElementById("recreateModPanel").style.display = mode === "modified" ? "block" : "none";
+}
+
+function resetRecreatePrompt() {
+  document.getElementById("recreatePromptBox").value = recreateState.basePrompt;
+  document.getElementById("recreateStatus").innerHTML =
+    `<div class="recreate-alert info">Reset prompt to verbatim artwork diffusion description.</div>`;
+}
+
+async function copyRecreatePrompt() {
+  const txt = document.getElementById("recreatePromptBox").value;
+  try {
+    await navigator.clipboard.writeText(txt);
+    document.getElementById("recreateStatus").innerHTML =
+      `<div class="recreate-alert ok">Copied diffusion prompt (${txt.length} chars) to clipboard!</div>`;
+  } catch (_) {
+    document.getElementById("recreatePromptBox").select();
+    document.execCommand("copy");
+  }
+}
+
+async function applyRecreatePromptMod() {
+  const mod = document.getElementById("recreateModInput").value.trim();
+  if (!mod) {
+    document.getElementById("recreateStatus").innerHTML =
+      `<div class="recreate-alert err">Enter a style modification (e.g. "line art -> photorealistic") or click a preset chip.</div>`;
+    return;
+  }
+  const btn = document.getElementById("btnApplyPromptMod");
+  btn.disabled = true;
+  btn.textContent = "Rewriting...";
+  document.getElementById("recreateStatus").innerHTML =
+    `<div class="recreate-alert info">Rewriting diffusion prompt with gemma4 (preserving all subjects &amp; poses)...</div>`;
+  try {
+    const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/recreate/modify-prompt`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        block_id: recreateState.blockId,
+        base_prompt: recreateState.basePrompt,
+        modification: mod,
+      }),
+    });
+    document.getElementById("recreatePromptBox").value = res.modified_prompt;
+    document.getElementById("recreateStatus").innerHTML =
+      `<div class="recreate-alert ok">Applied style mod in ${res.elapsed_s}s! Review or tweak the prompt below, then click <b>Recreate Image</b>.</div>`;
+  } catch (e) {
+    document.getElementById("recreateStatus").innerHTML =
+      `<div class="recreate-alert err">Prompt mod failed: ${esc(e.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Apply Mod";
+  }
+}
+
+async function runRecreateImage() {
+  saveRecreatePrefs();
+  const prompt = document.getElementById("recreatePromptBox").value.trim();
+  if (!prompt) return;
+  const [w, h] = document.getElementById("recreateSize").value.split("x").map(Number);
+  const backend = document.getElementById("recreateBackend").value;
+  const image_url = document.getElementById("recreateUrl").value.trim();
+  const image_model = document.getElementById("recreateModel").value.trim();
+  const api_key = document.getElementById("recreateApiKey").value.trim();
+  const modification = document.getElementById("recreateModInput").value.trim();
+
+  const btn = document.getElementById("btnRunRecreate");
+  btn.disabled = true;
+  btn.textContent = "Generating...";
+  document.getElementById("recreateOutBox").innerHTML =
+    `<span style="color:#fbbf24;">Generating via ${esc(backend)} (${esc(image_model || "default")})...</span>`;
+  document.getElementById("recreateStatus").innerHTML = "";
+
+  try {
+    const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/recreate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        block_id: recreateState.blockId,
+        prompt,
+        mode: recreateState.mode,
+        modification,
+        backend,
+        image_url,
+        image_model,
+        width: w || 768,
+        height: h || 768,
+        api_key,
+      }),
+    });
+    if (res.prompt_used) {
+      document.getElementById("recreatePromptBox").value = res.prompt_used;
+    }
+    if (!res.ok) {
+      document.getElementById("recreateOutBox").innerHTML =
+        `<span style="color:#f87171;">Generation did not complete</span>`;
+      document.getElementById("recreateStatus").innerHTML =
+        `<div class="recreate-alert err"><b>${esc(res.error || "Image generation error")}</b>${res.hint ? `<br><br>${esc(res.hint)}` : ""}</div>`;
+      return;
+    }
+    recreateState.lastFilename = res.filename || null;
+    document.getElementById("recreateOutBox").innerHTML =
+      `<img src="${res.image_url}" alt="Recreated artwork">`;
+    const approveBar = document.getElementById("recreateApproveBar");
+    if (approveBar && res.filename) {
+      const defLabel = recreateState.mode === "modified" && modification
+        ? modification.slice(0, 32).trim()
+        : `Verbatim (${(res.meta?.model || "flux").split(".")[0]})`;
+      document.getElementById("recreateApproveLabel").value = defLabel;
+      approveBar.style.display = "flex";
+    }
+    document.getElementById("recreateStatus").innerHTML =
+      `<div class="recreate-alert ok">Recreated via <b>${esc(res.meta?.backend)}</b> / <code>${esc(res.meta?.model)}</code> (${res.meta?.width}&times;${res.meta?.height}, seed=${res.meta?.seed}) in <b>${res.elapsed_s}s</b>! Click <b>Approve Alternate</b> to save it into this page's Markdown image variants.</div>`;
+  } catch (e) {
+    document.getElementById("recreateOutBox").innerHTML =
+      `<span style="color:#f87171;">Request failed</span>`;
+    document.getElementById("recreateStatus").innerHTML =
+      `<div class="recreate-alert err">${esc(e.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Recreate Image";
+  }
+}
+
+function renderRecreateVariantsStrip(blk) {
+  const wrap = document.getElementById("recreateVariantsList");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  const origPath = blk.original_asset_path || blk.asset_path;
+  const variants = (blk.asset_variants && blk.asset_variants.length > 0)
+    ? blk.asset_variants
+    : (origPath ? [{ id: "original", label: "Original Scan", path: origPath, kind: "original" }] : []);
+  const activeId = blk.active_asset_id || "original";
+
+  if (variants.length === 0) {
+    wrap.innerHTML = `<span style="color:var(--muted);font-size:11px;">No image variants yet.</span>`;
+    return;
+  }
+  for (const v of variants) {
+    const isAct = v.id === activeId;
+    const fname = (v.path || "").split("/").pop();
+    const card = document.createElement("div");
+    card.style.cssText = `width:130px;background:var(--panel2);border:2px solid ${isAct ? "#10b981" : "var(--border)"};border-radius:7px;padding:6px;cursor:pointer;display:flex;flex-direction:column;gap:4px;`;
+    card.onclick = () => selectAssetVariant(blk.id, v.id);
+    card.innerHTML = `
+      <div style="height:76px;background:#070b14;border-radius:4px;display:flex;align-items:center;justify-content:center;overflow:hidden;">
+        <img src="/api/books/${state.bookId}/assets/${fname}" style="max-width:100%;max-height:100%;object-fit:contain;">
+      </div>
+      <div style="font-size:10.5px;font-weight:700;color:${isAct ? "#6ee7b7" : "#e5e7eb"};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${esc(v.label)}">${esc(v.label)}</div>
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span class="tag ${isAct ? "ver" : "raw"}">${isAct ? "ACTIVE" : (v.kind === "original" ? "ORIG" : "ALT")}</span>
+        ${v.id !== "original" ? `<button class="danger" style="padding:1px 5px;font-size:9px;" onclick="event.stopPropagation();deleteAssetVariant('${blk.id}','${v.id}')" title="Remove alternate">&times;</button>` : ""}
+      </div>
+    `;
+    wrap.appendChild(card);
+  }
+}
+
+async function approveCurrentRecreation() {
+  if (!recreateState.blockId || !recreateState.lastFilename) return;
+  const label = document.getElementById("recreateApproveLabel").value.trim() || "Alternate";
+  const setActive = !!document.getElementById("chkApproveSetActive").checked;
+  const btn = document.getElementById("btnApproveVariant");
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/assets/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        block_id: recreateState.blockId,
+        recreation_filename: recreateState.lastFilename,
+        label,
+        set_active: setActive,
+      }),
+    });
+    state.pageData.decoded = res.decoded;
+    state.pageData.markdown = res.markdown;
+    renderRightPane();
+    const updatedBlk = (res.decoded.blocks || []).find(b => b.id === recreateState.blockId);
+    if (updatedBlk) renderRecreateVariantsStrip(updatedBlk);
+    document.getElementById("recreateApproveBar").style.display = "none";
+    document.getElementById("recreateStatus").innerHTML =
+      `<div class="recreate-alert ok">Approved <b>${esc(label)}</b> &amp; saved to <code>${esc(res.variant.path)}</code>${setActive ? " (now active in Markdown!)" : ""}!</div>`;
+  } catch (e) {
+    document.getElementById("recreateStatus").innerHTML =
+      `<div class="recreate-alert err">Approve failed: ${esc(e.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function selectAssetVariant(blockId, variantId) {
+  try {
+    const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/assets/select`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ block_id: blockId, variant_id: variantId }),
+    });
+    state.pageData.decoded = res.decoded;
+    state.pageData.markdown = res.markdown;
+    renderRightPane();
+    const updatedBlk = (res.decoded.blocks || []).find(b => b.id === blockId);
+    if (updatedBlk && recreateState.blockId === blockId) renderRecreateVariantsStrip(updatedBlk);
+    document.getElementById("jobLatestLog").textContent =
+      `Switched ${blockId} Markdown image -> ${res.active_variant?.label || variantId}`;
+  } catch (e) {
+    alert("Failed to switch image variant: " + e.message);
+  }
+}
+
+async function deleteAssetVariant(blockId, variantId) {
+  try {
+    const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/assets/variant`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ block_id: blockId, variant_id: variantId }),
+    });
+    state.pageData.decoded = res.decoded;
+    state.pageData.markdown = res.markdown;
+    renderRightPane();
+    const updatedBlk = (res.decoded.blocks || []).find(b => b.id === blockId);
+    if (updatedBlk && recreateState.blockId === blockId) renderRecreateVariantsStrip(updatedBlk);
+  } catch (e) {
+    alert("Failed to delete variant: " + e.message);
+  }
+}
+
+// ============================================================
+// Map Spec — Test Redraw Modal (Original Scan vs. Pure JSON SVG)
+// ============================================================
+const mapRedrawState = { blockId: null };
+
+async function openMapRedrawModal(shortId) {
+  if (!state.pageData?.decoded) {
+    alert("Decode this map block first so it has a saved Map Spec.");
+    return;
+  }
+  const blk = (state.pageData.decoded.blocks || []).find(b => b.id === shortId || b.id.endsWith(`:${shortId}`));
+  if (!blk) {
+    alert("Map block not found in decoded page.");
+    return;
+  }
+  mapRedrawState.blockId = blk.id;
+  document.getElementById("mapRedrawBlockLbl").textContent = `(${blk.id})`;
+  document.getElementById("mapRedrawJsonPre").style.display = "none";
+  document.getElementById("mapRedrawModal").classList.add("open");
+  await refreshMapRedrawSvg();
+}
+
+function closeMapRedrawModal() {
+  document.getElementById("mapRedrawModal").classList.remove("open");
+}
+
+function toggleMapRedrawJson() {
+  const pre = document.getElementById("mapRedrawJsonPre");
+  pre.style.display = pre.style.display === "none" ? "block" : "none";
+}
+
+async function refreshMapRedrawSvg() {
+  if (!mapRedrawState.blockId) return;
+  const showFsm = !!document.getElementById("chkMapRedrawFsm")?.checked;
+  document.getElementById("mapRedrawSvgBox").innerHTML = `<span style="color:#fbbf24;">Rendering SVG from saved JSON Map Spec...</span>`;
+  try {
+    const res = await api(
+      `/api/books/${state.bookId}/page/${state.currentPage}/map-redraw?block_id=${encodeURIComponent(mapRedrawState.blockId)}&show_fsm=${showFsm}`
+    );
+    const origBox = document.getElementById("mapRedrawOrigBox");
+    origBox.innerHTML = res.original_asset_url
+      ? `<img src="${res.original_asset_url}" alt="Original scanned map" style="max-height:62vh;">`
+      : `<span style="color:var(--muted);">Original asset missing</span>`;
+    document.getElementById("mapRedrawSvgBox").innerHTML = res.svg || `<span style="color:#f87171;">No SVG generated</span>`;
+    const st = res.stats || {};
+    document.getElementById("mapRedrawStats").textContent = st.grid_detected
+      ? `Encoding: ${st.map_encoding} | Grid: ${st.cols}x${st.rows} (1 sq = ${st.cell_size_ft} ft) | ${st.open_cells} open cells (${st.floor_rects} sparse rects) | ${st.rooms} rooms | ${st.transitions} transitions | ${st.portals} portals`
+      : `Encoding: ${st.map_encoding || "fsm"} (non-grid) | ${st.rooms || 0} rooms | ${st.transitions || 0} transitions — click Re-OCR on this map block to upgrade to Hybrid Grid+FSM!`;
+    document.getElementById("mapRedrawJsonPre").textContent = JSON.stringify(res.map_spec || {}, null, 2);
+  } catch (e) {
+    document.getElementById("mapRedrawSvgBox").innerHTML = `<div class="recreate-alert err">${esc(e.message)}</div>`;
   }
 }
 

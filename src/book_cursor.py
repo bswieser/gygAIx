@@ -36,6 +36,12 @@ import numpy as np
 import requests
 from PIL import Image
 
+from src.map_grid_extractor import (
+    enrich_map_spec_with_grid,
+    extract_graph_paper_grid,
+    render_ruled_map_overlay,
+)
+
 
 @dataclass
 class DecoderConfig:
@@ -633,7 +639,7 @@ class DivideAndConquerDecoder:
           - Triages `illustration` into `artwork` | `diagram` | `map` (or honors manual `diagram`/`map` tag)
           - `diagram` -> Graphviz DOT (`digraph ... { ... }`) + compressed image
           - `map`     -> FSM state-transition graph (rooms + doors/passages + DOT) OR cell-grid matrix + compressed image
-          - `artwork` -> Concise 2-3 sentence visual description + compressed image
+          - `artwork` -> Detailed diffusion-model-ready visual specification + compressed image
         """
         role = block["role"]
         hi_bbox = block["meta"]["highres_bbox"]
@@ -743,29 +749,146 @@ class DivideAndConquerDecoder:
                 block_id=block["id"],
             )
 
-        # 4. Standard Artwork / Narrative Illustration / Runes
-        desc_prompt = (
+        # 4. Standard Artwork / Narrative Illustration / Runes -> Diffusion-Model-Ready Visual Specification
+        art_prompt = (
             f"Context: {ctx_str}.\n"
-            "Describe this tabletop RPG manual illustration concisely in 2-3 sentences: "
-            "subjects, action, visual details, and any artist signature if visible. "
-            "Do not invent text that is not there."
+            "Analyze this tabletop RPG manual illustration with forensic visual detail so a diffusion model "
+            "(Flux / Stable Diffusion / Z-Image) could faithfully recreate the exact artwork from your description alone.\n"
+            "Be concrete and literal — NEVER say generic things like 'a figure' or 'an object resembling a pole' if you can "
+            "describe the actual armor, clothing, weapon, posture, facial features, anatomy, linework, shading, and framing. "
+            "Only describe what is visibly present; do NOT invent printed text that is not there.\n"
+            "Return ONLY strict JSON with these exact keys:\n"
+            "{\n"
+            '  "title": "Short clean descriptive title (4-9 words, complete words only)",\n'
+            '  "art_style": "Exact medium, era aesthetic, rendering style (e.g. 1979 B&W pen-and-ink line illustration with fine cross-hatching, or vintage fantasy oil painting), line weight, palette/tonal contrast, print texture",\n'
+            '  "composition": "Shot framing (wide/medium/close-up), camera angle, foreground/midground/background layout, focal point, vignette or border framing",\n'
+            '  "subjects": "Concrete left-to-right inventory of every character, creature, and key object: build, age/features, facial expression, exact pose and hand/limb positions, clothing/armor/headgear, weapons/gear/props held or worn, and physical interaction",\n'
+            '  "setting_and_lighting": "Environment, architecture, ground/props, atmospheric elements (flames, smoke, foliage, stone), light direction, shadow contrast, and mood",\n'
+            '  "text_and_signature": "Exact printed titles, labels, runes, or artist signature/initials visible inside the artwork, or \'none\'",\n'
+            '  "diffusion_prompt": "One cohesive, richly detailed prompt (90-170 words) ready to paste directly into Flux or Stable Diffusion to recreate this exact image: lead with art medium & style, then framing/camera angle, then every subject\'s exact appearance, pose, clothing, gear, and expression, then environment, lighting, palette, and rendering texture. Do NOT start with \'This illustration depicts\' or meta-commentary."\n'
+            "}"
         )
-        desc = self.client.chat(
+        raw_art = self.client.chat(
             self.vision_model,
-            desc_prompt,
+            art_prompt,
             images_b64=[b64],
-            temperature=0.1,
-            num_predict=300,
+            temperature=0.15,
+            num_predict=1100,
+            json_mode=True,
             think=self.cfg.enable_thinking,
         )
-        desc_clean = (desc or "").strip()
-        first_line = (desc_clean.splitlines()[0].strip() if desc_clean else f"Illustration {page_id} {block['id']}")[:120]
+        return self._format_artwork_visual_result(
+            raw_art=raw_art,
+            rel_asset=rel_asset,
+            page_id=page_id,
+            block_id=block["id"],
+        )
+
+    @staticmethod
+    def _clean_short_title(text: str, fallback: str, max_len: int = 96) -> str:
+        """Cleans an image alt/caption title and trims at a word boundary (never mid-word)."""
+        cleaned = re.sub(r"[\r\n\t]+", " ", str(text or "")).strip()
+        cleaned = cleaned.replace("[", "(").replace("]", ")").strip("\"' ")
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        if not cleaned:
+            return fallback
+        if len(cleaned) <= max_len:
+            return cleaned
+        cut = cleaned[: max_len + 1]
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:-")
+        else:
+            cut = cleaned[:max_len]
+        return cut or fallback
+
+    def _format_artwork_visual_result(
+        self,
+        raw_art: str,
+        rel_asset: str,
+        page_id: str,
+        block_id: str,
+    ) -> dict[str, Any]:
+        """Formats structured JSON (or raw-text fallback) artwork analysis into complete, non-truncated Markdown + metadata."""
+        fallback_title = f"Illustration {page_id} {block_id}"
+        parsed = self._safe_json_loads(raw_art) if raw_art else None
+
+        if isinstance(parsed, dict) and any(
+            str(parsed.get(k) or "").strip()
+            for k in ("diffusion_prompt", "subjects", "art_style", "composition", "setting_and_lighting")
+        ):
+            art_style = str(parsed.get("art_style") or "").strip()
+            composition = str(parsed.get("composition") or "").strip()
+            subjects = str(parsed.get("subjects") or "").strip()
+            setting = str(parsed.get("setting_and_lighting") or "").strip()
+            text_sig = str(parsed.get("text_and_signature") or "").strip()
+            diff_prompt = str(parsed.get("diffusion_prompt") or "").strip()
+            title_src = str(parsed.get("title") or "").strip() or subjects or diff_prompt
+            title = self._clean_short_title(title_src, fallback_title, max_len=96)
+
+            md_parts = [f"![{title}]({rel_asset})"]
+            desc_parts = []
+            if art_style:
+                md_parts.append(f"**Style & Medium:** {art_style}")
+                desc_parts.append(f"Style & Medium: {art_style}")
+            if composition:
+                md_parts.append(f"**Composition & Framing:** {composition}")
+                desc_parts.append(f"Composition & Framing: {composition}")
+            if subjects:
+                md_parts.append(f"**Subjects & Action:** {subjects}")
+                desc_parts.append(f"Subjects & Action: {subjects}")
+            if setting:
+                md_parts.append(f"**Setting & Lighting:** {setting}")
+                desc_parts.append(f"Setting & Lighting: {setting}")
+            if text_sig and text_sig.lower() not in ("none", "n/a", "null", "none visible", "no visible text"):
+                md_parts.append(f"**Visible Text / Signature:** {text_sig}")
+                desc_parts.append(f"Visible Text / Signature: {text_sig}")
+            if diff_prompt:
+                md_parts.append(f"> **Diffusion Prompt:** {diff_prompt}")
+                desc_parts.append(f"Diffusion Prompt: {diff_prompt}")
+
+            full_desc = "\n\n".join(desc_parts) or title
+            return {
+                "content": "\n\n".join(md_parts),
+                "asset_path": rel_asset,
+                "visual_type": "artwork",
+                "description": full_desc,
+                "diffusion_prompt": diff_prompt,
+                "structured_visual": {
+                    "visual_type": "artwork",
+                    "title": title,
+                    "art_style": art_style,
+                    "composition": composition,
+                    "subjects": subjects,
+                    "setting_and_lighting": setting,
+                    "text_and_signature": text_sig or "none",
+                    "diffusion_prompt": diff_prompt,
+                    "asset_path": rel_asset,
+                },
+                "self_corrected": False,
+            }
+
+        # Clean fallback if VLM returned plain text or empty string (never slices mid-word, never raises IndexError)
+        desc_clean = self._clean_ocr_response(raw_art or "")
+        if desc_clean:
+            first_sentence = re.split(r"(?<=[.!?])\s+", desc_clean, maxsplit=1)[0]
+            title = self._clean_short_title(first_sentence, fallback_title, max_len=96)
+            content = f"![{title}]({rel_asset})\n\n{desc_clean}"
+        else:
+            title = fallback_title
+            content = f"![{title}]({rel_asset})"
+            desc_clean = title
+
         return {
-            "content": f"![{first_line}]({rel_asset})",
+            "content": content,
             "asset_path": rel_asset,
             "visual_type": "artwork",
-            "description": desc_clean or first_line,
-            "structured_visual": {"visual_type": "artwork", "asset_path": rel_asset},
+            "description": desc_clean,
+            "diffusion_prompt": desc_clean if desc_clean != fallback_title else "",
+            "structured_visual": {
+                "visual_type": "artwork",
+                "title": title,
+                "asset_path": rel_asset,
+            },
             "self_corrected": False,
         }
 
@@ -779,14 +902,20 @@ class DivideAndConquerDecoder:
         block_id: str,
     ) -> dict[str, Any]:
         """
-        Resilient 3-Pass Map Encoder for small VLMs:
-          Pass 1: Whole map with higher token budget (`num_predict=3072`, `num_ctx=6144`) + compact FSM/Cell-Grid JSON.
-          Pass 2 (Auto Fallback): If Pass 1 truncates, fails JSON validation, or misses room transitions on a multi-room map,
-                  slice the full-res map into 4 overlapping quadrants (`NW`, `NE`, `SW`, `SE` with 12% overlap),
-                  decode each quadrant crisply, and stitch shared rooms + corridor/door transitions into one unified FSM!
-          Pass 3 (Last-Resort Downscaled Fallback): If still empty/invalid, downscale to 960px for a compact cell-grid/summary.
+        Option D — Hybrid Graph-Paper Map Spec Encoder:
+          Step 0 (OpenCV, ~100ms CPU): Detects whether a regular graph-paper grid is present,
+                  extracts exact sparse floor rectangles (`floor_rects`), dimensions (`cols x rows`),
+                  and renders a coordinate-ruled overlay (`0..cols-1`, `0..rows-1`) for the VLM.
+          Pass 1: Whole map (coordinate-ruled if graph paper!) with high token budget (`num_predict=3072`)
+                  capturing rooms with grid `[x, y, w, h]` bboxes, portals `(x, y)`, & FSM transitions.
+          Pass 2 (Option B1): Recursive Quadtree fallback if Pass 1 truncates or misses transitions.
+          Pass 3: Downscaled cell-grid fallback if still empty.
+          Post-Merge: Attaches exact CV `floor_rects`, computes measured room `dims_ft` / `area_ft2`,
+                      and BFS corridor `distance_ft` between connected rooms.
         """
-        use_fsm = bool(triage.get("has_numbered_rooms", True))
+        grid_info = extract_graph_paper_grid(full_crop)
+        has_cv_grid = bool(grid_info.get("grid_detected"))
+        use_fsm = bool(triage.get("has_numbered_rooms", True)) or has_cv_grid
 
         def resize_cap(im: Image.Image, cap: int) -> Image.Image:
             cw, ch = im.size
@@ -796,14 +925,30 @@ class DivideAndConquerDecoder:
             return im.resize((max(1, int(cw * sc)), max(1, int(ch * sc))), Image.Resampling.LANCZOS)
 
         def build_fsm_prompt(scope_label: str) -> str:
+            if has_cv_grid and scope_label == "Full Map":
+                cols, rows = grid_info["cols"], grid_info["rows"]
+                return (
+                    f"Context: {ctx_str}. Region: {scope_label}.\n"
+                    f"A {cols}x{rows} graph-paper grid has been detected and labeled along all 4 borders "
+                    f"(columns 0..{cols - 1} left-to-right, rows 0..{rows - 1} top-to-bottom).\n"
+                    "Read the room numbers/labels, their exact grid bounding box `[col, row, w, h]` (in squares), "
+                    "notable portals (doors, secret_door 'S', stairs, traps) at exact `[col, row]`, and room-to-room transitions.\n"
+                    "IMPORTANT: Keep JSON compact so `states`, `transitions`, AND `portals` complete cleanly!\n"
+                    "Return ONLY strict JSON:\n"
+                    '{"map_encoding": "hybrid_grid_fsm", "title": "short title", "grid_scale": "1 sq = 10 ft", '
+                    '"summary": "1-2 sentence overview", '
+                    '"states": [["1A", "room", [9, 4, 3, 3], "stairs,door"], ["3", "room", [8, 15, 5, 5], "secret_door"]], '
+                    '"transitions": [["1A", "2", "W", "door"], ["1A", "3", "S", "passage"]], '
+                    '"portals": [["door", [6, 5], "1A-2"], ["secret_door", [10, 19], "3"], ["stairs", [10, 2], "1A-4"]]}'
+                )
             return (
                 f"Context: {ctx_str}. Region: {scope_label}.\n"
-                "Encode the numbered/labeled rooms and their connecting corridors/doors as a compact State-Transition (FSM) graph.\n"
+                "Encode the numbered/labeled rooms (including estimated size in squares if visible) and their connecting corridors/doors as a compact State-Transition (FSM) graph.\n"
                 "IMPORTANT: Keep JSON compact so BOTH `states` AND `transitions` complete cleanly!\n"
                 "Return ONLY strict JSON:\n"
                 '{"map_encoding": "fsm", "title": "short title", "grid_scale": "1 sq = 10 ft or unknown", '
                 '"summary": "1-2 sentence overview", '
-                '"states": [["1A", "room", "stairs,door"], ["2", "room", "door"]], '
+                '"states": [["1A", "room", "3x3", "stairs,door"], ["2", "room", "2x4", "door"]], '
                 '"transitions": [["1A", "2", "W", "door"], ["1A", "3", "S", "passage"]]}'
             )
 
@@ -818,13 +963,15 @@ class DivideAndConquerDecoder:
                 '"grid": ["########", "#..D...#", "########"]}'
             )
 
-        strategy_used = "full_pass1"
+        strategy_used = "hybrid_cv_pass1" if has_cv_grid else "full_pass1"
         parsed_m: Optional[dict[str, Any]] = None
         states_norm: list[dict[str, Any]] = []
         trans_norm: list[dict[str, Any]] = []
+        portals_norm: list[dict[str, Any]] = []
 
-        # --- Pass 1: Whole map with higher token budget (num_predict=3072) ---
-        p1_b64 = pil_to_b64(resize_cap(full_crop, 1280))
+        # --- Pass 1: Whole map (with coordinate-ruled overlay when graph paper detected!) ---
+        pass1_img = render_ruled_map_overlay(full_crop, grid_info, max_dim=1280) if has_cv_grid else resize_cap(full_crop, 1280)
+        p1_b64 = pil_to_b64(pass1_img)
         raw_1 = self.client.chat(
             self.vision_model,
             build_fsm_prompt("Full Map") if use_fsm else build_grid_prompt(),
@@ -843,6 +990,7 @@ class DivideAndConquerDecoder:
                 if len(st1) >= 2 and len(tr1) >= 1:
                     pass1_ok = True
                     parsed_m, states_norm, trans_norm = parsed_1, st1, tr1
+                    portals_norm = self._normalize_portals(parsed_1.get("portals"))
             else:
                 if len(parsed_1.get("grid") or []) >= 3:
                     pass1_ok = True
@@ -870,9 +1018,10 @@ class DivideAndConquerDecoder:
                     strategy_used = f"pass1_plus_quadtree_d{max_d_used}"
                     parsed_m = parsed_1
                     states_norm, trans_norm = merged_st, merged_tr
+                    portals_norm = self._normalize_portals(parsed_1.get("portals"))
 
         # --- Pass 3: Last-Resort Downscaled Fallback (960px cell-grid) ---
-        if parsed_m is None or (use_fsm and not states_norm and not trans_norm):
+        if parsed_m is None or (use_fsm and not states_norm and not trans_norm and not has_cv_grid):
             strategy_used = "downscaled_960_fallback"
             raw_3 = self.client.chat(
                 self.vision_model,
@@ -886,28 +1035,55 @@ class DivideAndConquerDecoder:
             )
             parsed_m = self._safe_json_loads(raw_3) or {"map_encoding": "cell_grid", "grid": []}
 
-        enc_type = "fsm" if (states_norm or trans_norm) else (parsed_m.get("map_encoding") or "cell_grid")
-        title = str(parsed_m.get("title") or f"Map {page_id} {block_id}").strip()[:120]
-        summary = str(parsed_m.get("summary") or title).strip()
-        grid_scale = str(parsed_m.get("grid_scale") or "unknown").strip()
+        if parsed_m is None:
+            parsed_m = {}
 
-        md_parts = [f"![{title}]({rel_asset})", f"**Map ({enc_type}, scale: {grid_scale}, pass: {strategy_used}):** {summary}"]
+        if has_cv_grid:
+            enc_type = "hybrid_grid_fsm"
+        elif states_norm or trans_norm:
+            enc_type = "fsm"
+        else:
+            enc_type = parsed_m.get("map_encoding") or "cell_grid"
+
+        title = self._clean_short_title(
+            str(parsed_m.get("title") or ""), f"Map {page_id} {block_id}", max_len=96
+        )
+        summary = str(parsed_m.get("summary") or title).strip()
+        grid_scale = str(parsed_m.get("grid_scale") or ("1 sq = 10 ft" if has_cv_grid else "unknown")).strip()
+
         structured: dict[str, Any] = {
             "visual_type": "map",
             "map_encoding": enc_type,
-            "map_style": triage.get("map_style", "dungeon_grid"),
+            "map_style": "dungeon_grid" if has_cv_grid else triage.get("map_style", "dungeon_grid"),
             "encoding_strategy": strategy_used,
             "tiles_decoded": tiles_decoded,
             "title": title,
             "grid_scale": grid_scale,
             "summary": summary,
             "asset_path": rel_asset,
+            "states": states_norm,
+            "transitions": trans_norm,
+            "portals": portals_norm,
         }
 
-        if enc_type == "fsm":
+        if has_cv_grid:
+            structured = enrich_map_spec_with_grid(structured, grid_info)
+            states_norm = structured.get("states") or []
+            trans_norm = structured.get("transitions") or []
+
+        md_parts = [f"![{title}]({rel_asset})"]
+        if has_cv_grid:
+            g = structured["grid"]
+            md_parts.append(
+                f"**Map ({enc_type}, {g['cols']}x{g['rows']} grid, 1 sq = {g['cell_size_ft']} ft, "
+                f"{g['open_cells']} open cells / {len(structured.get('floor_rects') or [])} sparse rects, "
+                f"pass: {strategy_used}):** {summary}"
+            )
+        else:
+            md_parts.append(f"**Map ({enc_type}, scale: {grid_scale}, pass: {strategy_used}):** {summary}")
+
+        if enc_type in ("fsm", "hybrid_grid_fsm"):
             dot_src = self._build_map_dot(states_norm, trans_norm)
-            structured["states"] = states_norm
-            structured["transitions"] = trans_norm
             structured["dot"] = dot_src
             if states_norm or trans_norm:
                 md_parts.append(f"```dot\n{dot_src}\n```")
@@ -924,7 +1100,7 @@ class DivideAndConquerDecoder:
             "visual_type": "map",
             "description": summary,
             "structured_visual": structured,
-            "self_corrected": strategy_used != "full_pass1",
+            "self_corrected": strategy_used not in ("full_pass1", "hybrid_cv_pass1"),
         }
 
     def _decode_map_quadtree(
@@ -1017,8 +1193,39 @@ class DivideAndConquerDecoder:
         return out
 
     @staticmethod
+    def _normalize_portals(raw_portals: Any) -> list[dict[str, Any]]:
+        """Normalizes portal entries (`['door', [6, 5], '1A-2']` or dict) into uniform portal dicts."""
+        out: list[dict[str, Any]] = []
+        for p in raw_portals or []:
+            if isinstance(p, dict):
+                c = p.get("cell")
+                if isinstance(c, list) and len(c) == 2:
+                    try:
+                        out.append(
+                            {
+                                "type": str(p.get("type") or "door").strip(),
+                                "cell": [int(c[0]), int(c[1])],
+                                "connects": str(p.get("connects") or "").strip(),
+                            }
+                        )
+                    except Exception:
+                        pass
+            elif isinstance(p, list) and len(p) >= 2 and isinstance(p[1], list) and len(p[1]) == 2:
+                try:
+                    out.append(
+                        {
+                            "type": str(p[0] or "door").strip(),
+                            "cell": [int(p[1][0]), int(p[1][1])],
+                            "connects": str(p[2] or "").strip() if len(p) >= 3 else "",
+                        }
+                    )
+                except Exception:
+                    pass
+        return out
+
+    @staticmethod
     def _normalize_fsm_payload(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Normalizes either compact list tuples (['1A','room','door']) or dict entries into uniform FSM objects."""
+        """Normalizes compact tuples (`['1A','room',[9,4,3,3],'door']` or `['1A','room','door']`) or dicts into uniform FSM objects."""
         states: list[dict[str, Any]] = []
         for s in payload.get("states") or []:
             if isinstance(s, dict):
@@ -1028,14 +1235,43 @@ class DivideAndConquerDecoder:
                 feats = s.get("features") or []
                 if isinstance(feats, str):
                     feats = [x.strip() for x in feats.split(",") if x.strip()]
-                states.append({"id": sid, "kind": str(s.get("kind") or "room").strip(), "features": [str(f) for f in feats]})
+                entry: dict[str, Any] = {
+                    "id": sid,
+                    "kind": str(s.get("kind") or "room").strip(),
+                    "features": [str(f) for f in feats],
+                }
+                for k in ("bbox_cells", "cell", "dims_sq", "dims_ft", "area_sq", "area_ft2"):
+                    if s.get(k) is not None:
+                        entry[k] = s[k]
+                states.append(entry)
             elif isinstance(s, list) and len(s) >= 1:
                 sid = str(s[0]).strip()
                 if not sid:
                     continue
                 kind = str(s[1]).strip() if len(s) >= 2 else "room"
-                feats = [x.strip() for x in str(s[2]).split(",") if x.strip()] if len(s) >= 3 and s[2] else []
-                states.append({"id": sid, "kind": kind, "features": feats})
+                entry = {"id": sid, "kind": kind, "features": []}
+                if len(s) >= 3:
+                    third = s[2]
+                    if isinstance(third, list) and len(third) == 4:
+                        try:
+                            entry["bbox_cells"] = [int(v) for v in third]
+                        except Exception:
+                            pass
+                        if len(s) >= 4 and s[3]:
+                            entry["features"] = [x.strip() for x in str(s[3]).split(",") if x.strip()]
+                    elif isinstance(third, list) and len(third) == 2:
+                        try:
+                            entry["cell"] = [int(v) for v in third]
+                        except Exception:
+                            pass
+                        if len(s) >= 4 and s[3]:
+                            entry["features"] = [x.strip() for x in str(s[3]).split(",") if x.strip()]
+                    elif isinstance(third, str) and re.match(r"^\d+\s*[x×]\s*\d+", third.strip(), re.I) and len(s) >= 4:
+                        entry["dims_sq"] = third.strip().lower().replace("×", "x")
+                        entry["features"] = [x.strip() for x in str(s[3]).split(",") if x.strip()]
+                    elif third:
+                        entry["features"] = [x.strip() for x in str(third).split(",") if x.strip()]
+                states.append(entry)
 
         transitions: list[dict[str, Any]] = []
         for t in payload.get("transitions") or []:
@@ -1106,12 +1342,15 @@ class DivideAndConquerDecoder:
         for st in states:
             sid = str(st.get("id", "")).replace('"', '\\"')
             feats = ", ".join(str(x) for x in (st.get("features") or []))
-            lbl = f"{sid} ({st.get('kind', 'room')})" + (f" [{feats}]" if feats else "")
+            dim_tag = st.get("dims_ft") or (f"{st['dims_sq']} sq" if st.get("dims_sq") else "")
+            kind_str = f"{st.get('kind', 'room')} {dim_tag}".strip()
+            lbl = f"{sid} ({kind_str})" + (f" [{feats}]" if feats else "")
             dot_lines.append(f'  "{sid}" [label="{lbl}"];')
         for tr in transitions:
             src = str(tr.get("from", "")).replace('"', '\\"')
             dst = str(tr.get("to", "")).replace('"', '\\"')
-            elbl = " ".join(x for x in [str(tr.get("direction", "")), str(tr.get("via", ""))] if x).strip()
+            dist_tag = f"{tr['distance_ft']}ft" if tr.get("distance_ft") else ""
+            elbl = " ".join(x for x in [str(tr.get("direction", "")), str(tr.get("via", "")), dist_tag] if x).strip()
             dot_lines.append(f'  "{src}" -- "{dst}" [label="{elbl}"];')
         dot_lines.append("}")
         return "\n".join(dot_lines)
@@ -1993,7 +2232,7 @@ def polish_page_markdown(
         "- Join obvious broken mid-word hyphens across lines/columns cleanly.\n"
         "- CRITICAL RULES:\n"
         "  1. Keep EVERY word, dice notation (2d6, d%, 1-4), symbol (*, **), and number 100% VERBATIM.\n"
-        "  2. Keep EVERY image link `![...](assets/...)` and fenced code block (```dot / ```text) intact.\n"
+        "  2. Keep EVERY image link `![...](assets/...)`, artwork descriptions / `> **Diffusion Prompt:**` blockquotes, and fenced code blocks (```dot / ```text) intact.\n"
         "  3. Do NOT summarize, omit, reorder, or add commentary. Output ONLY the cleaned Markdown.\n\n"
         "INPUT MARKDOWN:\n"
         f"{raw_clean}"

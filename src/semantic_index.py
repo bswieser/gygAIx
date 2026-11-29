@@ -260,8 +260,9 @@ def build_semantic_chunks(
                     themes = ["visual_spatial", *themes][:3]
                 mets = _extract_metanyms(f"{title} {content} {blk.get('description', '')}", cfg)
                 md = content
-                if role == "illustration" and blk.get("description"):
-                    md = f"{content}\n\n{blk['description']}"
+                desc = (blk.get("description") or "").strip()
+                if role == "illustration" and desc and "\n\n" not in content and desc[:60] not in content:
+                    md = f"{content}\n\n{desc}"
 
                 sdata = (
                     blk.get("structured_table")

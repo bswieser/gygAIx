@@ -56,7 +56,7 @@ class TestStudioServerAPI(unittest.TestCase):
             self.assertEqual(r3.status_code, 200)
             self.assertEqual(r3.json()["review"]["status"], "verified")
 
-            # 4. Polish revert (`DELETE /polish`) cleanly removes polished_markdown & returns raw MD
+            # 4. Save Edits with UNCHANGED block text MUST preserve polished_markdown!
             ph_dec = self.ws / "ph" / "pages_decoded"
             ph_dec.mkdir(parents=True, exist_ok=True)
             (ph_dec / "decoded_p-12.json").write_text(
@@ -72,6 +72,18 @@ class TestStudioServerAPI(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            r_save_noop = self.client.put(
+                "/api/books/ph/page/12/content",
+                json={
+                    "blocks": [{"id": "p-12:block_1", "content": "Raw block text."}],
+                    "printed_page": 11,
+                    "review_status": "verified",
+                },
+            )
+            self.assertEqual(r_save_noop.status_code, 200)
+            self.assertEqual(r_save_noop.json()["markdown"], "## POLISHED VERSION")
+
+            # 5. Polish revert (`DELETE /polish`) cleanly removes polished_markdown & returns raw MD
             r4 = self.client.delete("/api/books/ph/page/12/polish")
             self.assertEqual(r4.status_code, 200)
             self.assertIn("Raw block text.", r4.json()["markdown"])
@@ -108,6 +120,360 @@ class TestStudioServerAPI(unittest.TestCase):
         ta.join()
         tb.join()
         self.assertEqual(events, ["a_in", "a_out", "b_in", "b_out"])
+
+    def test_recreate_prompt_mod_and_image_backends(self):
+        import base64
+        import io
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "workspace"
+            dec_dir = ws / "ph" / "pages_decoded"
+            dec_dir.mkdir(parents=True, exist_ok=True)
+            (dec_dir / "decoded_p-12.json").write_text(
+                json.dumps(
+                    {
+                        "page_id": "p-12",
+                        "pdf_page": 12,
+                        "printed_page": 11,
+                        "blocks": [
+                            {
+                                "id": "p-12:block_3",
+                                "role": "illustration",
+                                "asset_path": "assets/p-12_block_3.webp",
+                                "diffusion_prompt": "1979 B&W pen-and-ink line art of three medieval adventurers inspecting a broadsword.",
+                                "content": "![Three Adventurers](assets/p-12_block_3.webp)\n\n> **Diffusion Prompt:** 1979 B&W pen-and-ink line art of three medieval adventurers inspecting a broadsword.",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 64), (120, 40, 30)).save(buf, format="PNG")
+            fake_png = buf.getvalue()
+            fake_b64 = base64.b64encode(fake_png).decode("ascii")
+
+            class _Resp:
+                def __init__(self, code, payload):
+                    self.status_code = code
+                    self._p = payload
+                    self.text = json.dumps(payload)
+
+                def json(self):
+                    return self._p
+
+            with patch.object(server, "WORKSPACE_DIR", ws):
+                # 1. Presets endpoint
+                rp = self.client.get("/api/recreate/presets")
+                self.assertEqual(rp.status_code, 200)
+                self.assertGreaterEqual(len(rp.json()["presets"]), 4)
+
+                # 2. Prompt Mod endpoint (mocked LLM rewrite)
+                with patch("server.OllamaClient.is_reachable", return_value=True), patch(
+                    "server.OllamaClient.chat",
+                    return_value="Photorealistic 35mm film still of three medieval adventurers inspecting a weathered steel broadsword.",
+                ):
+                    rm = self.client.post(
+                        "/api/books/ph/page/12/recreate/modify-prompt",
+                        json={"block_id": "p-12:block_3", "modification": "line art -> photorealistic"},
+                    )
+                self.assertEqual(rm.status_code, 200)
+                self.assertIn("Photorealistic 35mm", rm.json()["modified_prompt"])
+
+                # 3. Successful image generation via OpenAI-compatible backend saves & serves PNG
+                with patch(
+                    "src.image_recreator.requests.post",
+                    return_value=_Resp(200, {"data": [{"b64_json": fake_b64}]}),
+                ):
+                    rg = self.client.post(
+                        "/api/books/ph/page/12/recreate",
+                        json={
+                            "block_id": "p-12:block_3",
+                            "mode": "verbatim",
+                            "backend": "openai",
+                            "image_url": "http://192.168.0.9:8080",
+                            "image_model": "flux2-klein",
+                            "width": 512,
+                            "height": 512,
+                        },
+                    )
+                self.assertEqual(rg.status_code, 200)
+                body = rg.json()
+                self.assertTrue(body["ok"])
+                r_img = self.client.get(body["image_url"])
+                self.assertEqual(r_img.status_code, 200)
+                self.assertEqual(r_img.headers["content-type"], "image/png")
+
+                # 4. Ollama 0.40 unsupported error returns actionable hint without losing prompt
+                with patch(
+                    "src.image_recreator.requests.post",
+                    return_value=_Resp(400, {"error": "image generation models are not currently supported"}),
+                ):
+                    ro = self.client.post(
+                        "/api/books/ph/page/12/recreate",
+                        json={
+                            "block_id": "p-12:block_3",
+                            "mode": "verbatim",
+                            "backend": "ollama",
+                            "image_url": "http://192.168.0.9:11434",
+                            "image_model": "x/flux2-klein:latest",
+                        },
+                    )
+                self.assertEqual(ro.status_code, 200)
+                self.assertFalse(ro.json()["ok"])
+                self.assertIn("not currently supported", ro.json()["error"])
+                self.assertIn("ComfyUI", ro.json()["hint"])
+                self.assertIn("broadsword", ro.json()["prompt_used"])
+
+    def test_atomic_review_state_no_concurrent_json_decode_error(self):
+        """Regression for p-180 concurrent save_review_state + load_review_state JSONDecodeError."""
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "workspace"
+            errors: list[Exception] = []
+            with patch.object(server, "WORKSPACE_DIR", ws):
+                server.save_review_state("dmg", {"p-1": {"status": "verified"}})
+
+                def writer():
+                    for i in range(40):
+                        try:
+                            server.save_review_state("dmg", {f"p-{i}": {"status": "verified", "note": "ok" * 20}})
+                        except Exception as e:
+                            errors.append(e)
+
+                def reader():
+                    for _ in range(80):
+                        try:
+                            d = server.load_review_state("dmg")
+                            self.assertIsInstance(d, dict)
+                        except Exception as e:
+                            errors.append(e)
+
+                tw = threading.Thread(target=writer)
+                tr = threading.Thread(target=reader)
+                tw.start()
+                tr.start()
+                tw.join()
+                tr.join()
+            self.assertEqual(errors, [])
+
+    def test_ambient_layout_worker_yields_when_busy_and_skips_existing(self):
+        """Ambient background layout worker yields when busy/paused and lays out only missing RAW pages."""
+        with tempfile.TemporaryDirectory() as td:
+            books = Path(td) / "books"
+            ws = Path(td) / "workspace"
+            books.mkdir()
+            (books / "dmg.pdf").write_bytes(b"%PDF-1.4")
+            layouts_dir = ws / "dmg" / "layouts"
+            layouts_dir.mkdir(parents=True, exist_ok=True)
+            # Pre-existing human-edited p-1 layout must NEVER be touched
+            (layouts_dir / "layout_p-1.json").write_text(json.dumps({"human": True}), encoding="utf-8")
+
+            worker = server.AmbientLayoutWorker(idle_grace_s=1.5, poll_interval_s=0.1)
+            called_pages: list[int] = []
+
+            def fake_ensure_layout(bid, pnum, force=False, **kw):
+                called_pages.append(pnum)
+                (layouts_dir / f"layout_p-{pnum}.json").write_text(json.dumps({"page": pnum}), encoding="utf-8")
+                return {"page": pnum}
+
+            with patch.object(server, "BOOKS_DIR", books), patch.object(server, "WORKSPACE_DIR", ws), patch.object(
+                server, "get_book_page_count", return_value=3
+            ), patch.object(server, "ensure_page_layout", side_effect=fake_ensure_layout):
+                # 1. Yields when interactive activity just occurred
+                worker.note_activity("dmg")
+                self.assertFalse(worker.step_once())
+                self.assertEqual(worker.snapshot()["state"], "yielding")
+                self.assertEqual(called_pages, [])
+
+                # 2. Yields when paused via toggle
+                worker.last_activity_ts = 0.0
+                worker.set_enabled(False)
+                self.assertFalse(worker.step_once())
+                self.assertEqual(worker.snapshot()["state"], "paused")
+
+                # 3. Re-enabled & idle -> processes p-2, then p-3, then goes idle (skipping p-1!)
+                worker.set_enabled(True)
+                self.assertTrue(worker.step_once())
+                self.assertTrue(worker.step_once())
+                self.assertFalse(worker.step_once())
+                self.assertEqual(called_pages, [2, 3])
+                self.assertEqual(worker.snapshot()["state"], "idle")
+                self.assertEqual(worker.snapshot()["processed_session"], 2)
+                self.assertEqual(json.loads((layouts_dir / "layout_p-1.json").read_text())["human"], True)
+
+        # Toggle endpoint smoke check
+        rt1 = self.client.post("/api/ambient/toggle", json={"enabled": False})
+        self.assertEqual(rt1.status_code, 200)
+        self.assertFalse(rt1.json()["ambient"]["enabled"])
+        rt2 = self.client.post("/api/ambient/toggle", json={"enabled": True})
+        self.assertEqual(rt2.status_code, 200)
+        self.assertTrue(rt2.json()["ambient"]["enabled"])
+
+    def test_approve_select_and_delete_asset_variants(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "workspace"
+            dec_dir = ws / "dmg" / "pages_decoded"
+            assets_dir = ws / "dmg" / "assets"
+            rec_dir = ws / "dmg" / "recreations"
+            for d in (dec_dir, assets_dir, rec_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            Image.new("RGB", (64, 64), (220, 220, 220)).save(assets_dir / "p-37_block_3.webp", format="WEBP")
+            Image.new("RGB", (64, 64), (40, 80, 120)).save(rec_dir / "p-37_block_3_12345.png", format="PNG")
+            (rec_dir / "p-37_block_3_12345.json").write_text(
+                json.dumps({"modification": "photorealistic", "meta": {"model": "flux2", "seed": 42}}),
+                encoding="utf-8",
+            )
+            (dec_dir / "decoded_p-37.json").write_text(
+                json.dumps(
+                    {
+                        "page_id": "p-37",
+                        "pdf_page": 37,
+                        "printed_page": 36,
+                        "polished_markdown": "## HENCHMEN\n\n![Art](assets/p-37_block_3.webp)\n\nText.",
+                        "blocks": [
+                            {
+                                "id": "p-37:block_3",
+                                "role": "illustration",
+                                "asset_path": "assets/p-37_block_3.webp",
+                                "content": "![Art](assets/p-37_block_3.webp)\n\n> **Diffusion Prompt:** test",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with patch.object(server, "WORKSPACE_DIR", ws):
+                # 1. Approve recreation as active alternate
+                ra = self.client.post(
+                    "/api/books/dmg/page/37/assets/approve",
+                    json={
+                        "block_id": "p-37:block_3",
+                        "recreation_filename": "p-37_block_3_12345.png",
+                        "label": "Photorealistic",
+                        "set_active": True,
+                    },
+                )
+                self.assertEqual(ra.status_code, 200)
+                body = ra.json()
+                alt_id = body["variant"]["id"]
+                alt_path = body["variant"]["path"]
+                self.assertTrue((assets_dir / Path(alt_path).name).exists())
+                self.assertIn(alt_path, body["markdown"])
+                blk = body["decoded"]["blocks"][0]
+                self.assertEqual(blk["active_asset_id"], alt_id)
+                self.assertEqual(len(blk["asset_variants"]), 2)
+
+                # 2. Switch back to original scan
+                rs = self.client.put(
+                    "/api/books/dmg/page/37/assets/select",
+                    json={"block_id": "p-37:block_3", "variant_id": "original"},
+                )
+                self.assertEqual(rs.status_code, 200)
+                self.assertIn("assets/p-37_block_3.webp", rs.json()["markdown"])
+
+                # 3. Cannot delete original; deleting alternate succeeds cleanly
+                r_bad = self.client.request(
+                    "DELETE",
+                    "/api/books/dmg/page/37/assets/variant",
+                    json={"block_id": "p-37:block_3", "variant_id": "original"},
+                )
+                self.assertEqual(r_bad.status_code, 400)
+                r_del = self.client.request(
+                    "DELETE",
+                    "/api/books/dmg/page/37/assets/variant",
+                    json={"block_id": "p-37:block_3", "variant_id": alt_id},
+                )
+                self.assertEqual(r_del.status_code, 200)
+                self.assertEqual(len(r_del.json()["decoded"]["blocks"][0]["asset_variants"]), 1)
+
+    def test_hybrid_map_grid_extractor_and_test_redraw_endpoint(self):
+        import numpy as np
+        from PIL import Image
+        from src.map_grid_extractor import (
+            decompress_rects_to_grid,
+            enrich_map_spec_with_grid,
+            extract_graph_paper_grid,
+            render_map_spec_svg,
+        )
+
+        # Build crisp synthetic 12x10 dark-rock / white-floor graph-paper dungeon (cell=30px)
+        cell = 30
+        pad = 60
+        W, H = 12 * cell + pad * 2, 10 * cell + pad * 2
+        arr = np.full((H, W), 45, dtype=np.uint8)
+        gt = np.zeros((10, 12), dtype=np.uint8)
+        gt[1:4, 1:5] = 1   # Room 1: 4x3
+        gt[2, 5:8] = 1     # Corridor: 3x1
+        gt[1:5, 8:11] = 1  # Room 2: 3x4
+        for r in range(10):
+            for c in range(12):
+                if gt[r, c]:
+                    y1, y2 = pad + r * cell, pad + (r + 1) * cell
+                    x1, x2 = pad + c * cell, pad + (c + 1) * cell
+                    arr[y1 + 1 : y2, x1 + 1 : x2] = 248
+        syn_im = Image.fromarray(arr, mode="L").convert("RGB")
+
+        ginfo = extract_graph_paper_grid(syn_im)
+        self.assertTrue(ginfo["grid_detected"])
+        self.assertEqual(ginfo["cols"], 10)  # trimmed cols 1..10
+        self.assertEqual(ginfo["rows"], 4)   # trimmed rows 1..4
+        reconstructed = decompress_rects_to_grid(ginfo["cols"], ginfo["rows"], ginfo["floor_rects"])
+        self.assertTrue(np.array_equal(reconstructed, gt[1:5, 1:11]))
+
+        enriched = enrich_map_spec_with_grid(
+            {
+                "grid_scale": "1 sq = 10 ft",
+                "states": [
+                    {"id": "1", "kind": "room", "bbox_cells": [0, 0, 4, 3], "features": ["door"]},
+                    {"id": "2", "kind": "room", "bbox_cells": [7, 0, 3, 4], "features": ["stairs"]},
+                ],
+                "transitions": [{"from": "1", "to": "2", "direction": "E", "via": "passage"}],
+                "portals": [{"type": "door", "cell": [4, 1], "connects": "1-2"}],
+            },
+            ginfo,
+        )
+        self.assertEqual(enriched["states"][0]["dims_ft"], "40x30 ft")
+        self.assertEqual(enriched["states"][0]["area_ft2"], 1200)
+        self.assertGreater(enriched["transitions"][0]["distance_ft"], 0)
+        svg = render_map_spec_svg(enriched, show_fsm=True)
+        self.assertIn("<svg", svg)
+        self.assertIn("Pure-Spec Redraw", svg)
+
+        # Also test `/api/books/{id}/page/{p}/map-redraw` endpoint
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "workspace"
+            dec_dir = ws / "dmg" / "pages_decoded"
+            dec_dir.mkdir(parents=True, exist_ok=True)
+            (dec_dir / "decoded_p-96.json").write_text(
+                json.dumps(
+                    {
+                        "page_id": "p-96",
+                        "pdf_page": 96,
+                        "blocks": [
+                            {
+                                "id": "p-96:block_3",
+                                "role": "map",
+                                "asset_path": "assets/p-96_block_3.webp",
+                                "structured_visual": enriched,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(server, "WORKSPACE_DIR", ws):
+                r = self.client.get("/api/books/dmg/page/96/map-redraw?block_id=p-96:block_3&show_fsm=true")
+                self.assertEqual(r.status_code, 200)
+                d = r.json()
+                self.assertTrue(d["ok"])
+                self.assertTrue(d["stats"]["grid_detected"])
+                self.assertIn("<svg", d["svg"])
 
 
 if __name__ == "__main__":

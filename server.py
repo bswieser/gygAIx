@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -29,7 +31,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.book_cursor import BookCursor, DecoderConfig, DivideAndConquerDecoder, OllamaClient, polish_page_markdown
+from src.image_recreator import (
+    DEFAULT_IMAGE_MODEL,
+    STYLE_MOD_PRESETS,
+    ImageGenError,
+    extract_block_diffusion_prompt,
+    generate_recreation_image,
+    modify_diffusion_prompt,
+)
 from src.layout_engine import HybridLayoutEngine, LayoutConfig
+from src.map_grid_extractor import render_map_spec_svg
 from src.pdf_loader import extract_pdf_pages, parse_page_spec
 from src.prereader import BookPreReader
 from src.semantic_index import DEFAULT_EMBED_URL, Embedder768, RulesKnowledgeBase
@@ -118,11 +129,189 @@ class JobManager:
 
 
 JOBS = JobManager()
+
+
+class AmbientLayoutWorker:
+    """
+    Low-priority ambient background worker that runs pure-CPU HybridLayoutEngine
+    on unprocessed RAW pages whenever the Studio is idle:
+      - Yields immediately when a foreground batch job (`JOBS`) is running,
+        a VLM decode is in flight, or interactive user activity happened recently.
+      - Prioritizes the user's currently open book (`active_book_id`).
+      - Acquires non-blocking per-page locks and strictly skips existing `layout_p-*.json`
+        files, so it NEVER overwrites human edits or blocks interactive clicks.
+    """
+
+    def __init__(self, idle_grace_s: float = 2.0, poll_interval_s: float = 1.0):
+        self.idle_grace_s = float(idle_grace_s)
+        self.poll_interval_s = float(poll_interval_s)
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.thread: Optional[threading.Thread] = None
+        self.enabled: bool = True
+        self.active_book_id: Optional[str] = None
+        self.last_activity_ts: float = 0.0
+        self.state_info: dict[str, Any] = {
+            "enabled": True,
+            "state": "idle",  # idle | working | yielding | paused
+            "book_id": None,
+            "current_page": None,
+            "processed_session": 0,
+            "remaining_in_book": 0,
+            "total_in_book": 0,
+            "last_error": None,
+        }
+
+    def note_activity(self, book_id: Optional[str] = None) -> None:
+        with self.lock:
+            self.last_activity_ts = time.time()
+            if book_id:
+                self.active_book_id = book_id.lower()
+
+    def set_enabled(self, enabled: bool) -> dict[str, Any]:
+        with self.lock:
+            self.enabled = bool(enabled)
+            self.state_info["enabled"] = self.enabled
+            if not self.enabled:
+                self.state_info["state"] = "paused"
+                self.state_info["current_page"] = None
+            return dict(self.state_info)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return dict(self.state_info)
+
+    def is_system_busy(self) -> bool:
+        if not self.enabled:
+            return True
+        if JOBS.state.get("running"):
+            return True
+        if _VLM_DECODE_LOCK.locked():
+            return True
+        with self.lock:
+            if (time.time() - self.last_activity_ts) < self.idle_grace_s:
+                return True
+        return False
+
+    def _candidate_books(self) -> list[str]:
+        if not BOOKS_DIR.exists():
+            return []
+        found = [p.stem.lower() for p in sorted(BOOKS_DIR.glob("*.pdf"))]
+        with self.lock:
+            active = self.active_book_id
+        if active and active in found:
+            found.remove(active)
+            found.insert(0, active)
+        return found
+
+    def step_once(self) -> bool:
+        """
+        Processes at most ONE unprocessed RAW page if the system is not busy.
+        Returns True if a page was laid out, False if idle/yielding/nothing left.
+        """
+        if not self.enabled:
+            with self.lock:
+                self.state_info["state"] = "paused"
+                self.state_info["current_page"] = None
+            return False
+
+        if self.is_system_busy():
+            with self.lock:
+                self.state_info["state"] = "yielding"
+                self.state_info["current_page"] = None
+            return False
+
+        for bid in self._candidate_books():
+            try:
+                total = get_book_page_count(bid)
+                dirs = get_book_dirs(bid)
+                layouts_dir = dirs["layouts"]
+            except Exception:
+                continue
+
+            missing = [p for p in range(1, total + 1) if not (layouts_dir / f"layout_p-{p}.json").exists()]
+            if not missing:
+                continue
+
+            for pnum in missing:
+                if self.stop_event.is_set() or self.is_system_busy():
+                    with self.lock:
+                        self.state_info["state"] = "yielding" if self.enabled else "paused"
+                        self.state_info["current_page"] = None
+                    return False
+
+                lk = get_page_lock(bid, pnum)
+                if not lk.acquire(blocking=False):
+                    # User is actively interacting with this page; skip immediately
+                    continue
+                try:
+                    lpath = layouts_dir / f"layout_p-{pnum}.json"
+                    if lpath.exists():
+                        continue
+                    with self.lock:
+                        self.state_info.update(
+                            {
+                                "enabled": self.enabled,
+                                "state": "working",
+                                "book_id": bid,
+                                "current_page": pnum,
+                                "remaining_in_book": len(missing),
+                                "total_in_book": total,
+                            }
+                        )
+                    ensure_page_layout(bid, pnum, force=False)
+                    with self.lock:
+                        self.state_info["processed_session"] += 1
+                        self.state_info["remaining_in_book"] = max(0, len(missing) - 1)
+                        self.state_info["last_error"] = None
+                    return True
+                except Exception as exc:
+                    with self.lock:
+                        self.state_info["last_error"] = f"{bid} p-{pnum}: {exc}"
+                    return False
+                finally:
+                    lk.release()
+
+        # All pages across all books are laid out!
+        with self.lock:
+            self.state_info["state"] = "idle"
+            self.state_info["current_page"] = None
+            self.state_info["remaining_in_book"] = 0
+        return False
+
+    def start(self) -> None:
+        if self.thread and self.thread.is_alive():
+            return
+        self.stop_event.clear()
+
+        def loop():
+            while not self.stop_event.is_set():
+                did_work = self.step_once()
+                # Gentle pacing: brief 50ms yield between pages, longer poll when idle/busy
+                self.stop_event.wait(0.05 if did_work else self.poll_interval_s)
+
+        self.thread = threading.Thread(target=loop, name="ambient-layout", daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+
+AMBIENT = AmbientLayoutWorker()
 _PDF_PAGE_COUNT_CACHE: dict[str, int] = {}
 _EMBEDDER_CACHE: dict[str, Embedder768] = {}
 _PAGE_LOCKS: dict[tuple[str, int], threading.Lock] = {}
 _PAGE_LOCKS_GUARD = threading.Lock()
 _VLM_DECODE_LOCK = threading.Lock()
+_REVIEW_STATE_LOCK = threading.Lock()
+
+
+def _atomic_write_json(path: Path, data: Any, *, ensure_ascii: bool = False) -> None:
+    """Atomically writes JSON via a sibling temp file + os.replace so concurrent readers never see a truncated file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=ensure_ascii), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def get_page_lock(book_id: str, pnum: int) -> threading.Lock:
@@ -172,23 +361,28 @@ def get_book_dirs(book_id: str) -> dict[str, Path]:
         "layouts": out / "layouts",
         "decoded": out / "pages_decoded",
         "assets": out / "assets",
+        "recreations": out / "recreations",
         "review": out / "review_state.json",
     }
-    for k in ("root", "pages", "layouts", "decoded", "assets"):
+    for k in ("root", "pages", "layouts", "decoded", "assets", "recreations"):
         d[k].mkdir(parents=True, exist_ok=True)
     return d
 
 
 def load_review_state(book_id: str) -> dict[str, Any]:
     rpath = get_book_dirs(book_id)["review"]
-    if rpath.exists():
-        return json.loads(rpath.read_text(encoding="utf-8"))
-    return {}
+    with _REVIEW_STATE_LOCK:
+        if rpath.exists():
+            raw = rpath.read_text(encoding="utf-8").strip()
+            if raw:
+                return json.loads(raw)
+        return {}
 
 
 def save_review_state(book_id: str, data: dict[str, Any]) -> None:
     rpath = get_book_dirs(book_id)["review"]
-    rpath.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with _REVIEW_STATE_LOCK:
+        _atomic_write_json(rpath, data)
 
 
 def ensure_page_extracted(book_id: str, pnum: int) -> dict[str, Any]:
@@ -229,7 +423,7 @@ def ensure_page_layout(
         highres_path=entry["highres_path"],
         force_rotation_deg=force_rotation_deg,
     )
-    lpath.write_text(json.dumps(layout, indent=2), encoding="utf-8")
+    _atomic_write_json(lpath, layout)
     return layout
 
 
@@ -290,6 +484,7 @@ class ContentSaveRequest(BaseModel):
     blocks: list[dict[str, Any]]
     printed_page: Optional[int] = None
     running_headers: Optional[list[str]] = None
+    polished_markdown: Optional[str] = None
     review_status: Optional[str] = None
     review_note: Optional[str] = None
 
@@ -330,6 +525,53 @@ class CorpusRefsRequest(BaseModel):
     configured: bool = True
 
 
+class PromptModRequest(BaseModel):
+    block_id: Optional[str] = None
+    base_prompt: Optional[str] = None
+    modification: str = ""
+    ollama_url: str = DEFAULT_VLM_URL
+    model: str = "gemma4:latest"
+
+
+class RecreateImageRequest(BaseModel):
+    block_id: Optional[str] = None
+    prompt: Optional[str] = None
+    mode: str = "verbatim"  # verbatim | modified
+    modification: str = ""
+    backend: str = "ollama"  # ollama | openai | a1111 | comfyui
+    image_url: str = DEFAULT_VLM_URL
+    image_model: str = DEFAULT_IMAGE_MODEL
+    width: int = 768
+    height: int = 768
+    steps: Optional[int] = None
+    seed: Optional[int] = None
+    negative_prompt: str = ""
+    api_key: str = ""
+    ollama_url: str = DEFAULT_VLM_URL
+    llm_model: str = "gemma4:latest"
+
+
+class AmbientToggleRequest(BaseModel):
+    enabled: bool = True
+
+
+class ApproveAssetVariantRequest(BaseModel):
+    block_id: str
+    recreation_filename: str
+    label: str = "Alternate"
+    set_active: bool = True
+
+
+class SelectAssetVariantRequest(BaseModel):
+    block_id: str
+    variant_id: str
+
+
+class DeleteAssetVariantRequest(BaseModel):
+    block_id: str
+    variant_id: str
+
+
 # ======================================================================
 # Routes: UI & Health
 # ======================================================================
@@ -362,7 +604,14 @@ def api_status(ollama_url: str = DEFAULT_VLM_URL, embed_url: str = DEFAULT_EMBED
         "embedder_url": emb.embed_url,
         "kb_exists": KB_PATH.exists(),
         "job": JOBS.snapshot(),
+        "ambient": AMBIENT.snapshot(),
     }
+
+
+@app.post("/api/ambient/toggle")
+def api_toggle_ambient(req: AmbientToggleRequest):
+    info = AMBIENT.set_enabled(req.enabled)
+    return {"ok": True, "ambient": info}
 
 
 # ======================================================================
@@ -460,9 +709,11 @@ def api_book_pages(book_id: str):
 # ======================================================================
 @app.get("/api/books/{book_id}/page/{pnum}")
 def api_get_page(book_id: str, pnum: int):
+    AMBIENT.note_activity(book_id)
     dirs = get_book_dirs(book_id)
     pid = f"p-{pnum}"
-    layout = ensure_page_layout(book_id, pnum, force=False)
+    with get_page_lock(book_id, pnum):
+        layout = ensure_page_layout(book_id, pnum, force=False)
     dpath = dirs["decoded"] / f"decoded_{pid}.json"
     decoded = json.loads(dpath.read_text(encoding="utf-8")) if dpath.exists() else None
     review = load_review_state(book_id).get(pid, {"status": "unreviewed", "note": ""})
@@ -503,21 +754,381 @@ def api_get_asset(book_id: str, filename: str):
     return FileResponse(str(fpath))
 
 
+@app.get("/api/books/{book_id}/recreations/{filename}")
+def api_get_recreation(book_id: str, filename: str):
+    fpath = (get_book_dirs(book_id)["recreations"] / Path(filename).name).resolve()
+    if not fpath.exists():
+        raise HTTPException(status_code=404, detail="Recreation image not found")
+    return FileResponse(str(fpath))
+
+
+@app.get("/api/recreate/presets")
+def api_recreate_presets():
+    return {"presets": STYLE_MOD_PRESETS, "default_model": DEFAULT_IMAGE_MODEL, "default_url": DEFAULT_VLM_URL}
+
+
+def _find_decoded_block(book_id: str, pnum: int, block_id: Optional[str]) -> Optional[dict[str, Any]]:
+    if not block_id:
+        return None
+    dirs = get_book_dirs(book_id)
+    dpath = dirs["decoded"] / f"decoded_p-{pnum}.json"
+    if not dpath.exists():
+        return None
+    page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+    short_id = block_id.split(":")[-1]
+    for b in page_doc.get("blocks", []):
+        if b.get("id") == block_id or str(b.get("id", "")).endswith(f":{short_id}"):
+            return b
+    return None
+
+
+@app.post("/api/books/{book_id}/page/{pnum}/recreate/modify-prompt")
+def api_modify_recreate_prompt(book_id: str, pnum: int, req: PromptModRequest):
+    blk = _find_decoded_block(book_id, pnum, req.block_id)
+    base_prompt = (req.base_prompt or "").strip() or (extract_block_diffusion_prompt(blk) if blk else "")
+    if not base_prompt:
+        raise HTTPException(status_code=400, detail="No base diffusion prompt found for this block.")
+    mod = (req.modification or "").strip()
+    if not mod:
+        return {"ok": True, "base_prompt": base_prompt, "modified_prompt": base_prompt, "modification": "", "elapsed_s": 0.0}
+
+    cli = OllamaClient(req.ollama_url, timeout_s=120)
+    if not cli.is_reachable():
+        raise HTTPException(status_code=503, detail=f"Ollama LLM not reachable at {req.ollama_url}")
+    t0 = time.time()
+    with _VLM_DECODE_LOCK:
+        rewritten = modify_diffusion_prompt(base_prompt, mod, cli, model=req.model)
+    elapsed = round(time.time() - t0, 2)
+    JOBS.log(f"Modified diffusion prompt for p-{pnum}:{req.block_id or 'custom'} ({elapsed}s).")
+    return {
+        "ok": True,
+        "base_prompt": base_prompt,
+        "modified_prompt": rewritten,
+        "modification": mod,
+        "elapsed_s": elapsed,
+    }
+
+
+@app.post("/api/books/{book_id}/page/{pnum}/recreate")
+def api_recreate_image(book_id: str, pnum: int, req: RecreateImageRequest):
+    dirs = get_book_dirs(book_id)
+    pid = f"p-{pnum}"
+    blk = _find_decoded_block(book_id, pnum, req.block_id)
+    base_prompt = extract_block_diffusion_prompt(blk) if blk else ""
+    final_prompt = (req.prompt or "").strip() or base_prompt
+    if not final_prompt:
+        raise HTTPException(status_code=400, detail="No diffusion prompt available. Re-decode the artwork block first.")
+
+    # Auto-apply prompt mod if user chose `modified` mode and passed a modification without pre-rewriting
+    if req.mode == "modified" and req.modification.strip() and final_prompt == base_prompt:
+        cli = OllamaClient(req.ollama_url, timeout_s=120)
+        if not cli.is_reachable():
+            raise HTTPException(status_code=503, detail=f"Ollama LLM not reachable at {req.ollama_url}")
+        with _VLM_DECODE_LOCK:
+            final_prompt = modify_diffusion_prompt(base_prompt, req.modification, cli, model=req.llm_model)
+
+    orig_asset_url = None
+    if blk and blk.get("asset_path"):
+        orig_asset_url = f"/api/books/{book_id}/assets/{Path(blk['asset_path']).name}"
+
+    t0 = time.time()
+    try:
+        png_bytes, meta = generate_recreation_image(
+            final_prompt,
+            backend=req.backend,
+            base_url=req.image_url,
+            model=req.image_model,
+            width=req.width,
+            height=req.height,
+            steps=req.steps,
+            seed=req.seed,
+            negative_prompt=req.negative_prompt,
+            api_key=req.api_key,
+        )
+    except ImageGenError as e:
+        JOBS.log(f"Recreate failed ({req.backend}): {e}")
+        return {
+            "ok": False,
+            "error": str(e),
+            "hint": e.hint,
+            "status_code": e.status_code,
+            "base_prompt": base_prompt,
+            "prompt_used": final_prompt,
+            "original_asset_url": orig_asset_url,
+        }
+
+    elapsed = round(time.time() - t0, 2)
+    short_id = (req.block_id or "custom").split(":")[-1]
+    ts = int(time.time())
+    fname = f"{pid}_{short_id}_{ts}.png"
+    out_path = dirs["recreations"] / fname
+    out_path.write_bytes(png_bytes)
+    (dirs["recreations"] / f"{pid}_{short_id}_{ts}.json").write_text(
+        json.dumps(
+            {
+                "book_id": book_id,
+                "page_id": pid,
+                "block_id": req.block_id,
+                "mode": req.mode,
+                "modification": req.modification,
+                "base_prompt": base_prompt,
+                "prompt_used": final_prompt,
+                "meta": meta,
+                "elapsed_s": elapsed,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    JOBS.log(f"Recreated {pid}:{short_id} via {req.backend}/{meta.get('model')} in {elapsed}s -> {fname}")
+    return {
+        "ok": True,
+        "image_url": f"/api/books/{book_id}/recreations/{fname}",
+        "filename": fname,
+        "original_asset_url": orig_asset_url,
+        "base_prompt": base_prompt,
+        "prompt_used": final_prompt,
+        "meta": meta,
+        "elapsed_s": elapsed,
+    }
+
+
+def _ensure_block_asset_variants(blk: dict[str, Any]) -> list[dict[str, Any]]:
+    """Initializes `original_asset_path`, `asset_variants`, and `active_asset_id` on a visual block if absent."""
+    orig_path = blk.get("original_asset_path") or blk.get("asset_path")
+    if orig_path and not blk.get("original_asset_path"):
+        blk["original_asset_path"] = orig_path
+    variants = list(blk.get("asset_variants") or [])
+    if orig_path and not any(v.get("id") == "original" for v in variants):
+        variants.insert(
+            0,
+            {
+                "id": "original",
+                "label": "Original Scan",
+                "path": orig_path,
+                "kind": "original",
+                "model": None,
+                "style_mod": None,
+                "seed": None,
+                "prompt": None,
+            },
+        )
+    blk["asset_variants"] = variants
+    if not blk.get("active_asset_id"):
+        blk["active_asset_id"] = "original"
+    return variants
+
+
+def _apply_active_asset_path(page_doc: dict[str, Any], blk: dict[str, Any], new_rel_path: str) -> None:
+    """Swaps the active image asset path inside the block's metadata, content Markdown, and polished_markdown."""
+    old_path = blk.get("asset_path")
+    blk["asset_path"] = new_rel_path
+    if isinstance(blk.get("structured_visual"), dict):
+        blk["structured_visual"]["asset_path"] = new_rel_path
+
+    content = str(blk.get("content") or "")
+    if old_path and old_path in content:
+        blk["content"] = content.replace(old_path, new_rel_path)
+    elif re.search(r"!\[(.*?)\]\(assets/[^)]+\)", content):
+        blk["content"] = re.sub(r"(!\[.*?\]\()assets/[^)]+(\))", rf"\g<1>{new_rel_path}\g<2>", content, count=1)
+
+    if old_path and page_doc.get("polished_markdown") and old_path in page_doc["polished_markdown"]:
+        page_doc["polished_markdown"] = page_doc["polished_markdown"].replace(old_path, new_rel_path)
+
+
+@app.post("/api/books/{book_id}/page/{pnum}/assets/approve")
+def api_approve_asset_variant(book_id: str, pnum: int, req: ApproveAssetVariantRequest):
+    AMBIENT.note_activity(book_id)
+    dirs = get_book_dirs(book_id)
+    pid = f"p-{pnum}"
+    dpath = dirs["decoded"] / f"decoded_{pid}.json"
+    if not dpath.exists():
+        raise HTTPException(status_code=404, detail=f"Page {pid} is not decoded yet.")
+
+    rec_name = Path(req.recreation_filename).name
+    rec_path = dirs["recreations"] / rec_name
+    if not rec_path.exists():
+        raise HTTPException(status_code=404, detail=f"Recreation image not found: {rec_name}")
+
+    # Load recreation sidecar metadata if available
+    rec_meta: dict[str, Any] = {}
+    meta_path = rec_path.with_suffix(".json")
+    if meta_path.exists():
+        try:
+            rec_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    short_id = req.block_id.split(":")[-1]
+    ts = int(time.time())
+    alt_fname = f"{pid}_{short_id}_alt_{ts}.webp"
+    alt_path = dirs["assets"] / alt_fname
+    with Image.open(rec_path) as im:
+        im.convert("RGB").save(alt_path, format="WEBP", quality=88, method=4)
+    rel_alt = f"assets/{alt_fname}"
+
+    new_var = {
+        "id": f"alt_{ts}",
+        "label": (req.label or "Alternate").strip()[:60],
+        "path": rel_alt,
+        "kind": "recreation",
+        "model": (rec_meta.get("meta") or {}).get("model"),
+        "backend": (rec_meta.get("meta") or {}).get("backend"),
+        "seed": (rec_meta.get("meta") or {}).get("seed"),
+        "style_mod": rec_meta.get("modification") or None,
+        "prompt": rec_meta.get("prompt_used") or None,
+        "created_at": ts,
+    }
+
+    with get_page_lock(book_id, pnum):
+        page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+        target_blk = next(
+            (b for b in page_doc.get("blocks", []) if b.get("id") == req.block_id or str(b.get("id", "")).endswith(f":{short_id}")),
+            None,
+        )
+        if not target_blk:
+            raise HTTPException(status_code=404, detail=f"Block {req.block_id} not found on {pid}")
+
+        variants = _ensure_block_asset_variants(target_blk)
+        variants.append(new_var)
+        target_blk["asset_variants"] = variants
+        if req.set_active:
+            target_blk["active_asset_id"] = new_var["id"]
+            _apply_active_asset_path(page_doc, target_blk, rel_alt)
+
+        _atomic_write_json(dpath, page_doc)
+
+    JOBS.log(f"Approved alternate '{new_var['label']}' for {pid}:{short_id} -> {rel_alt} (active={req.set_active})")
+    return {
+        "ok": True,
+        "variant": new_var,
+        "decoded": page_doc,
+        "markdown": render_page_markdown(page_doc),
+    }
+
+
+@app.put("/api/books/{book_id}/page/{pnum}/assets/select")
+def api_select_asset_variant(book_id: str, pnum: int, req: SelectAssetVariantRequest):
+    AMBIENT.note_activity(book_id)
+    dirs = get_book_dirs(book_id)
+    pid = f"p-{pnum}"
+    dpath = dirs["decoded"] / f"decoded_{pid}.json"
+    if not dpath.exists():
+        raise HTTPException(status_code=404, detail=f"Page {pid} is not decoded yet.")
+
+    short_id = req.block_id.split(":")[-1]
+    with get_page_lock(book_id, pnum):
+        page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+        target_blk = next(
+            (b for b in page_doc.get("blocks", []) if b.get("id") == req.block_id or str(b.get("id", "")).endswith(f":{short_id}")),
+            None,
+        )
+        if not target_blk:
+            raise HTTPException(status_code=404, detail=f"Block {req.block_id} not found on {pid}")
+
+        variants = _ensure_block_asset_variants(target_blk)
+        chosen = next((v for v in variants if v.get("id") == req.variant_id), None)
+        if not chosen:
+            raise HTTPException(status_code=404, detail=f"Asset variant '{req.variant_id}' not found")
+
+        target_blk["active_asset_id"] = chosen["id"]
+        _apply_active_asset_path(page_doc, target_blk, chosen["path"])
+        _atomic_write_json(dpath, page_doc)
+
+    return {
+        "ok": True,
+        "active_variant": chosen,
+        "decoded": page_doc,
+        "markdown": render_page_markdown(page_doc),
+    }
+
+
+@app.delete("/api/books/{book_id}/page/{pnum}/assets/variant")
+def api_delete_asset_variant(book_id: str, pnum: int, req: DeleteAssetVariantRequest):
+    AMBIENT.note_activity(book_id)
+    if req.variant_id == "original":
+        raise HTTPException(status_code=400, detail="Cannot delete the original scanned asset.")
+    dirs = get_book_dirs(book_id)
+    pid = f"p-{pnum}"
+    dpath = dirs["decoded"] / f"decoded_{pid}.json"
+    if not dpath.exists():
+        raise HTTPException(status_code=404, detail=f"Page {pid} is not decoded yet.")
+
+    short_id = req.block_id.split(":")[-1]
+    with get_page_lock(book_id, pnum):
+        page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+        target_blk = next(
+            (b for b in page_doc.get("blocks", []) if b.get("id") == req.block_id or str(b.get("id", "")).endswith(f":{short_id}")),
+            None,
+        )
+        if not target_blk:
+            raise HTTPException(status_code=404, detail=f"Block {req.block_id} not found on {pid}")
+
+        variants = _ensure_block_asset_variants(target_blk)
+        target_blk["asset_variants"] = [v for v in variants if v.get("id") != req.variant_id]
+        if target_blk.get("active_asset_id") == req.variant_id:
+            orig = next((v for v in target_blk["asset_variants"] if v.get("id") == "original"), None)
+            if orig:
+                target_blk["active_asset_id"] = "original"
+                _apply_active_asset_path(page_doc, target_blk, orig["path"])
+        _atomic_write_json(dpath, page_doc)
+
+    return {"ok": True, "decoded": page_doc, "markdown": render_page_markdown(page_doc)}
+
+
+@app.get("/api/books/{book_id}/page/{pnum}/map-redraw")
+def api_map_test_redraw(book_id: str, pnum: int, block_id: str, show_fsm: bool = True):
+    """
+    Pure-Spec Map Redraw: renders an SVG solely from the saved JSON `structured_visual`
+    map spec (without reading the scanned image) for side-by-side comparison in Studio.
+    """
+    blk = _find_decoded_block(book_id, pnum, block_id)
+    if not blk:
+        raise HTTPException(status_code=404, detail=f"Decoded block {block_id} not found on p-{pnum}")
+    sv = blk.get("structured_visual") or {}
+    svg = render_map_spec_svg(sv, show_fsm=show_fsm)
+    orig_path = blk.get("original_asset_path") or blk.get("asset_path")
+    orig_url = f"/api/books/{book_id}/assets/{Path(orig_path).name}" if orig_path else None
+    g = sv.get("grid") or {}
+    return {
+        "ok": True,
+        "svg": svg,
+        "original_asset_url": orig_url,
+        "map_spec": sv,
+        "stats": {
+            "map_encoding": sv.get("map_encoding"),
+            "grid_detected": bool(sv.get("grid_detected")),
+            "cols": g.get("cols", 0),
+            "rows": g.get("rows", 0),
+            "cell_size_ft": g.get("cell_size_ft"),
+            "open_cells": g.get("open_cells", 0),
+            "floor_rects": len(sv.get("floor_rects") or []),
+            "rooms": len(sv.get("states") or []),
+            "transitions": len(sv.get("transitions") or []),
+            "portals": len(sv.get("portals") or []),
+        },
+    }
+
+
 @app.post("/api/books/{book_id}/page/{pnum}/layout")
 def api_rerun_layout(book_id: str, pnum: int, req: LayoutRunRequest):
-    layout = ensure_page_layout(
-        book_id,
-        pnum,
-        force=True,
-        force_rotation_deg=req.force_rotation_deg,
-        min_col_gutter=req.min_col_gutter,
-        min_row_gutter=req.min_row_gutter,
-    )
+    AMBIENT.note_activity(book_id)
+    with get_page_lock(book_id, pnum):
+        layout = ensure_page_layout(
+            book_id,
+            pnum,
+            force=True,
+            force_rotation_deg=req.force_rotation_deg,
+            min_col_gutter=req.min_col_gutter,
+            min_row_gutter=req.min_row_gutter,
+        )
     return {"ok": True, "layout": layout}
 
 
 @app.put("/api/books/{book_id}/page/{pnum}/layout")
 def api_save_layout(book_id: str, pnum: int, req: LayoutSaveRequest):
+    AMBIENT.note_activity(book_id)
     with get_page_lock(book_id, pnum):
         return _save_layout_locked(book_id, pnum, req)
 
@@ -577,7 +1188,7 @@ def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest):
     layout["page_metadata"]["total_blocks"] = len(cleaned_blocks)
     layout["page_metadata"]["total_reading_blocks"] = len(body_blks)
     layout["page_metadata"]["human_edited_layout"] = True
-    lpath.write_text(json.dumps(layout, indent=2), encoding="utf-8")
+    _atomic_write_json(lpath, layout)
 
     # Keep decoded JSON roles/order/printed_page synchronized if already decoded
     dpath = dirs["decoded"] / f"decoded_{pid}.json"
@@ -621,6 +1232,7 @@ def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest):
 
 @app.post("/api/books/{book_id}/page/{pnum}/decode")
 def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
+    AMBIENT.note_activity(book_id)
     dirs = get_book_dirs(book_id)
     pid = f"p-{pnum}"
     layout = ensure_page_layout(book_id, pnum, force=False)
@@ -747,19 +1359,28 @@ def _save_content_locked(book_id: str, pnum: int, req: ContentSaveRequest):
         page_doc["running_headers"] = req.running_headers
 
     edits_by_id = {b["id"]: b for b in req.blocks}
+    any_block_changed = False
     for blk in page_doc.get("blocks", []):
         if blk["id"] in edits_by_id:
             ed = edits_by_id[blk["id"]]
-            if "content" in ed:
+            changed_this = False
+            if "content" in ed and ed["content"] != blk.get("content", ""):
                 blk["content"] = ed["content"]
-            if "role" in ed:
+                changed_this = True
+            if "role" in ed and ed["role"] != blk.get("role"):
                 blk["role"] = ed["role"]
-            blk["human_edited"] = True
+                changed_this = True
+            if changed_this:
+                blk["human_edited"] = True
+                any_block_changed = True
 
     page_doc["human_edited"] = True
-    # Clear stale polished overlay when user edits underlying block text directly
-    page_doc.pop("polished_markdown", None)
-    page_doc.pop("polish_stats", None)
+    if req.polished_markdown is not None:
+        page_doc["polished_markdown"] = req.polished_markdown
+    elif any_block_changed:
+        # Only clear polished overlay if the user actually modified underlying block text/roles!
+        page_doc.pop("polished_markdown", None)
+        page_doc.pop("polish_stats", None)
     dpath.write_text(json.dumps(page_doc, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if req.review_status is not None or req.review_note is not None:
@@ -1099,7 +1720,9 @@ def api_search(
 
 
 if __name__ == "__main__":
+    AMBIENT.start()
     print("============================================================")
     print("  D&D Book Ingestion Studio -> http://localhost:8765")
+    print("  Ambient CPU Layout Worker: ENABLED (yields when busy)")
     print("============================================================")
     uvicorn.run(app, host="127.0.0.1", port=8765, log_level="warning")
