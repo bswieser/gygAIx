@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gygAIx — 3D Semantic World & Vector Explorer</title>
+  <style>
+    :root {
+      --bg: #070a10; --panel: #121822; --panel2: #1b2331; --border: #273247;
+      --text: #e6edf7; --muted: #8da0bc; --accent: #4ea1ff;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+    header { height: 50px; background: var(--panel); border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; padding: 0 12px; flex-shrink: 0; }
+    .brand { font-weight: 800; color: #fff; font-size: 14px; margin-right: 4px; }
+    .nav-tabs { display: flex; gap: 4px; background: #0a0e14; padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
+    .nav-tab { color: var(--muted); text-decoration: none; font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 6px; }
+    .nav-tab:hover { color: #fff; background: #1e2636; }
+    .nav-tab.active { background: var(--accent); color: #07101c; }
+    select, input, button { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px; }
+    button { cursor: pointer; font-weight: 600; }
+    button:hover { border-color: var(--accent); }
+    button.active-btn { background: var(--accent); color: #07101c; border-color: var(--accent); }
+    .spacer { flex: 1; }
+
+    .workspace { flex: 1; display: grid; grid-template-columns: 1fr 360px; min-height: 0; }
+    .stage { position: relative; overflow: hidden; background: radial-gradient(ellipse at center, #111b2e 0%, #05080e 100%); }
+    canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+
+    .hud { position: absolute; top: 10px; left: 10px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; background: #121822dd; backdrop-filter: blur(6px); padding: 6px 9px; border-radius: 8px; border: 1px solid var(--border); }
+    .legend { position: absolute; bottom: 10px; left: 10px; display: flex; flex-wrap: wrap; gap: 8px; background: #121822dd; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); font-size: 11px; }
+    .leg-item { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+    .leg-item.off { opacity: 0.35; text-decoration: line-through; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+
+    .drawer { background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+    .drawer-head { padding: 12px 14px; border-bottom: 1px solid var(--border); }
+    .drawer-body { flex: 1; overflow-y: auto; padding: 12px 14px; font-size: 12.5px; line-height: 1.55; }
+    .pill { display: inline-block; font-size: 10.5px; padding: 2px 7px; border-radius: 99px; background: #222e45; color: #bfdbfe; margin: 2px 4px 2px 0; }
+    .nbr-btn { display: block; width: 100%; text-align: left; margin-bottom: 4px; padding: 5px 8px; background: #0d131d; border: 1px solid var(--border); border-radius: 6px; font-size: 11.5px; color: var(--text); }
+    .nbr-btn:hover { border-color: var(--accent); background: #192336; }
+    .md-box { background: #0c111a; border: 1px solid var(--border); border-radius: 8px; padding: 10px; white-space: pre-wrap; font-size: 12px; color: #cbd5e1; max-height: 300px; overflow-y: auto; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">gygAIx</div>
+    <nav class="nav-tabs">
+      <a class="nav-tab" href="/">Ingest Studio</a>
+      <a class="nav-tab" href="/reader">Manual Reader</a>
+      <a class="nav-tab" href="/graph">2D Graph</a>
+      <a class="nav-tab active" href="/graph3d">3D Graph</a>
+    </nav>
+    <select id="bookSel"><option value="">All Books</option></select>
+    <input id="qInput" type="text" placeholder="Search 3D concepts..." style="width:190px;" />
+    <button id="btnLoad" class="active-btn">Load</button>
+    <button id="btnReset">Reset</button>
+    <div class="spacer"></div>
+    <span id="statLabel" style="font-size:11.5px;color:var(--muted);">Loading 3D world...</span>
+  </header>
+
+  <div class="workspace">
+    <div class="stage">
+      <canvas id="canvas3d"></canvas>
+      <div class="hud">
+        <span style="font-size:11px;color:var(--muted);font-weight:700;">3D SPACE:</span>
+        <button id="btnTension3d" class="active-btn">3D Force-Tension</button>
+        <button id="btnPca3d" title="Project real 768-d nomic-embed-text vectors into 3D space">768-d Semantic Cloud</button>
+        <button id="btnPlanes3d" title="Stack Book -> Chapter -> Section -> Rule on 3D vertical planes">3D Hierarchy Planes</button>
+        <label style="font-size:11.5px;margin-left:6px;"><input type="checkbox" id="chkOrbit" checked /> Auto-Orbit</label>
+        <label style="font-size:11.5px;"><input type="checkbox" id="chkHubs" checked /> Hubs</label>
+        <label style="font-size:11.5px;"><input type="checkbox" id="chkEdges" checked /> Edges</label>
+        <select id="limitSel">
+          <option value="140">140 nodes</option>
+          <option value="240" selected>240 nodes</option>
+          <option value="420">420 nodes</option>
+        </select>
+      </div>
+      <div class="legend" id="legendBar"></div>
+    </div>
+
+    <aside class="drawer">
+      <div class="drawer-head">
+        <div style="font-size:11px;text-transform:uppercase;letter-spacing:.8px;color:var(--muted);font-weight:700;">3D Node Inspector</div>
+        <div id="inspTitle" style="font-size:15px;font-weight:700;margin-top:4px;">Click any sphere in 3D space</div>
+        <div id="inspMeta" style="font-size:11px;color:var(--muted);margin-top:2px;">Left-drag to orbit · Scroll to zoom · Click to fly &amp; inspect</div>
+      </div>
+      <div class="drawer-body" id="inspBody">
+        <p style="color:var(--muted);">Switch between <b>3D Force-Tension</b> (physics clustering), <b>768-d Semantic Cloud</b> (true PCA projection of your 768-d vectors), and <b>3D Hierarchy Planes</b>.</p>
+      </div>
+    </aside>
+  </div>
+
+  <script>
+    const TYPE_COLORS = {
+      book_summary: "#f59e0b",
+      chapter_summary: "#fb923c",
+      section_summary: "#facc15",
+      category: "#a78bfa",
+      theme: "#2dd4bf",
+      rule: "#4ea1ff",
+      table: "#34d399",
+      map: "#f43f5e",
+      diagram: "#ec4899",
+      illustration: "#818cf8",
+      glossary_term: "#94a3b8",
+      cross_book: "#e879f9",
+    };
+
+    const TIER_Y = {
+      book_summary: -190,
+      category: -120,
+      chapter_summary: -110,
+      theme: -35,
+      section_summary: -25,
+      map: 55,
+      table: 65,
+      rule: 135,
+      diagram: 135,
+      illustration: 145,
+      glossary_term: 195,
+      cross_book: 195,
+    };
+
+    const canvas = document.getElementById("canvas3d");
+    const ctx = canvas.getContext("2d");
+
+    const W = {
+      nodes: [],
+      links: [],
+      byId: new Map(),
+      adj: new Map(),
+      hiddenTypes: new Set(),
+      mode: "tension", // tension | pca | planes
+      yaw: 0.55,
+      pitch: 0.28,
+      dist: 680,
+      target: { x: 0, y: 0, z: 0 },
+      goalTarget: { x: 0, y: 0, z: 0 },
+      dragging: false,
+      dragMoved: false,
+      lastMouse: { x: 0, y: 0 },
+      hoverId: null,
+      selectedId: null,
+      centerId: null,
+      simAlpha: 1.0,
+      projected: [],
+    };
+
+    function escHtml(s) {
+      return String(s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    }
+
+    function resize() {
+      const r = canvas.parentElement.getBoundingClientRect();
+      canvas.width = Math.max(300, Math.floor(r.width * devicePixelRatio));
+      canvas.height = Math.max(300, Math.floor(r.height * devicePixelRatio));
+      ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    function baseRadius(n) {
+      const b = n.node_type === "book_summary" ? 13
+        : (n.node_type === "category" || n.node_type === "chapter_summary") ? 9.5
+        : (n.node_type === "theme" || n.node_type === "section_summary" || n.node_type === "map") ? 7.5 : 5;
+      return Math.min(17, b + Math.sqrt(n.degree || 0) * 0.8);
+    }
+
+    async function loadGraph() {
+      const book = document.getElementById("bookSel").value;
+      const q = document.getElementById("qInput").value.trim();
+      const hubs = document.getElementById("chkHubs").checked;
+      const limit = document.getElementById("limitSel").value;
+      const params = new URLSearchParams({ limit, include_hubs: hubs, include_3d: "true" });
+      if (book) params.set("book_id", book);
+      if (q) params.set("q", q);
+      if (W.centerId) { params.set("center_id", W.centerId); params.set("depth", "2"); }
+
+      document.getElementById("statLabel").textContent = "Loading 3D...";
+      const r = await fetch("/api/graph/subgraph?" + params.toString());
+      const data = await r.json();
+
+      const bsel = document.getElementById("bookSel");
+      if (bsel.options.length <= 1 && data.meta && data.meta.books) {
+        data.meta.books.forEach(b => {
+          const opt = document.createElement("option");
+          opt.value = b; opt.textContent = b.toUpperCase();
+          bsel.appendChild(opt);
+        });
+      }
+
+      const N = (data.nodes || []).length;
+      W.nodes = (data.nodes || []).map((n, i) => {
+        // Fibonacci sphere initial placement
+        const phi = Math.acos(1 - 2 * (i + 0.5) / Math.max(1, N));
+        const theta = Math.PI * (1 + Math.sqrt(5)) * i;
+        const rad = 180;
+        const px = n.pca_x || (rad * Math.sin(phi) * Math.cos(theta));
+        const py = n.pca_y || (rad * Math.cos(phi));
+        const pz = n.pca_z || (rad * Math.sin(phi) * Math.sin(theta));
+        const planeAng = (i / Math.max(1, N)) * Math.PI * 2 * 3;
+        const planeRad = 45 + (i % 9) * 26;
+        return {
+          ...n,
+          x: rad * Math.sin(phi) * Math.cos(theta),
+          y: rad * Math.cos(phi),
+          z: rad * Math.sin(phi) * Math.sin(theta),
+          vx: 0, vy: 0, vz: 0,
+          pcaX: px, pcaY: py, pcaZ: pz,
+          planeX: Math.cos(planeAng) * planeRad,
+          planeY: TIER_Y[n.node_type] ?? 130,
+          planeZ: Math.sin(planeAng) * planeRad,
+          r: baseRadius(n),
+        };
+      });
+      W.byId = new Map(W.nodes.map(n => [n.id, n]));
+      W.links = (data.links || []).filter(l => W.byId.has(l.source) && W.byId.has(l.target));
+      W.adj = new Map();
+      W.links.forEach(l => {
+        if (!W.adj.has(l.source)) W.adj.set(l.source, new Set());
+        if (!W.adj.has(l.target)) W.adj.set(l.target, new Set());
+        W.adj.get(l.source).add(l.target);
+        W.adj.get(l.target).add(l.source);
+      });
+
+      W.simAlpha = 1.0;
+      W.goalTarget = { x: 0, y: 0, z: 0 };
+      renderLegend(data.meta.node_types || []);
+      document.getElementById("statLabel").textContent = `${W.nodes.length} spheres · ${W.links.length} links (768-d PCA ready)`;
+    }
+
+    function renderLegend(types) {
+      const el = document.getElementById("legendBar");
+      el.innerHTML = types.map(t => `
+        <div class="leg-item ${W.hiddenTypes.has(t) ? "off" : ""}" data-type="${escHtml(t)}">
+          <span class="dot" style="background:${TYPE_COLORS[t] || "#cbd5e1"}"></span>
+          <span>${escHtml(t.replace("_", " "))}</span>
+        </div>
+      `).join("");
+      el.querySelectorAll(".leg-item").forEach(item => {
+        item.onclick = () => {
+          const t = item.dataset.type;
+          if (W.hiddenTypes.has(t)) W.hiddenTypes.delete(t);
+          else W.hiddenTypes.add(t);
+          item.classList.toggle("off");
+        };
+      });
+    }
+
+    function setMode(mode) {
+      W.mode = mode;
+      ["btnTension3d", "btnPca3d", "btnPlanes3d"].forEach(id => document.getElementById(id).classList.remove("active-btn"));
+      document.getElementById(mode === "tension" ? "btnTension3d" : (mode === "pca" ? "btnPca3d" : "btnPlanes3d")).classList.add("active-btn");
+      if (mode === "tension") W.simAlpha = 0.9;
+    }
+
+    function step3D() {
+      // Smooth camera target interpolation
+      W.target.x += (W.goalTarget.x - W.target.x) * 0.08;
+      W.target.y += (W.goalTarget.y - W.target.y) * 0.08;
+      W.target.z += (W.goalTarget.z - W.target.z) * 0.08;
+
+      if (document.getElementById("chkOrbit").checked && !W.dragging) {
+        W.yaw += 0.0028;
+      }
+
+      const vis = W.nodes.filter(n => !W.hiddenTypes.has(n.node_type));
+      if (W.mode === "pca") {
+        for (const n of vis) {
+          n.x += (n.pcaX - n.x) * 0.1;
+          n.y += (n.pcaY - n.y) * 0.1;
+          n.z += (n.pcaZ - n.z) * 0.1;
+        }
+        return;
+      }
+      if (W.mode === "planes") {
+        for (const n of vis) {
+          n.x += (n.planeX - n.x) * 0.1;
+          n.y += (n.planeY - n.y) * 0.1;
+          n.z += (n.planeZ - n.z) * 0.1;
+        }
+        return;
+      }
+
+      if (W.simAlpha < 0.01) return;
+      const N = vis.length;
+      const rep = 2200, kSpring = 0.04, grav = 0.014;
+      for (let i = 0; i < N; i++) {
+        const a = vis[i];
+        for (let j = i + 1; j < N; j++) {
+          const b = vis[j];
+          const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+          const d2 = dx * dx + dy * dy + dz * dz + 25;
+          if (d2 > 180000) continue;
+          const d = Math.sqrt(d2);
+          const f = (rep / d2) * W.simAlpha;
+          const fx = (dx / d) * f, fy = (dy / d) * f, fz = (dz / d) * f;
+          a.vx -= fx; a.vy -= fy; a.vz -= fz;
+          b.vx += fx; b.vy += fy; b.vz += fz;
+        }
+      }
+      for (const l of W.links) {
+        const a = W.byId.get(l.source), b = W.byId.get(l.target);
+        if (!a || !b || W.hiddenTypes.has(a.node_type) || W.hiddenTypes.has(b.node_type)) continue;
+        const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+        const d = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+        const tLen = l.type === "SUMMARIZES" ? 72 : 92;
+        const f = (d - tLen) * kSpring * W.simAlpha;
+        const fx = (dx / d) * f, fy = (dy / d) * f, fz = (dz / d) * f;
+        a.vx += fx; a.vy += fy; a.vz += fz;
+        b.vx -= fx; b.vy -= fy; b.vz -= fz;
+      }
+      for (const n of vis) {
+        n.vx = (n.vx - n.x * grav * W.simAlpha) * 0.84;
+        n.vy = (n.vy - n.y * grav * W.simAlpha) * 0.84;
+        n.vz = (n.vz - n.z * grav * W.simAlpha) * 0.84;
+        n.x += Math.max(-20, Math.min(20, n.vx));
+        n.y += Math.max(-20, Math.min(20, n.vy));
+        n.z += Math.max(-20, Math.min(20, n.vz));
+      }
+      W.simAlpha *= 0.99;
+    }
+
+    function project(x, y, z, w, h) {
+      const dx = x - W.target.x, dy = y - W.target.y, dz = z - W.target.z;
+      const cy = Math.cos(W.yaw), sy = Math.sin(W.yaw);
+      const cp = Math.cos(W.pitch), sp = Math.sin(W.pitch);
+      const rx = dx * cy - dz * sy;
+      const rz1 = dx * sy + dz * cy;
+      const ry = dy * cp - rz1 * sp;
+      const rz = dy * sp + rz1 * cp;
+      const camZ = rz + W.dist;
+      if (camZ < 20) return null;
+      const fov = 560;
+      const scale = fov / camZ;
+      return { sx: w / 2 + rx * scale, sy: h / 2 + ry * scale, scale, depth: camZ };
+    }
+
+    function render() {
+      step3D();
+      const w = canvas.clientWidth, h = canvas.clientHeight;
+      ctx.clearRect(0, 0, w, h);
+
+      const projMap = new Map();
+      const projectedList = [];
+      for (const n of W.nodes) {
+        if (W.hiddenTypes.has(n.node_type)) continue;
+        const p = project(n.x, n.y, n.z, w, h);
+        if (!p) continue;
+        const item = { node: n, ...p, sr: Math.max(2.2, n.r * p.scale) };
+        projMap.set(n.id, item);
+        projectedList.push(item);
+      }
+
+      const activeFocus = W.hoverId || W.selectedId;
+      const focusNbrs = activeFocus ? (W.adj.get(activeFocus) || new Set()) : null;
+
+      // Draw edges
+      if (document.getElementById("chkEdges").checked) {
+        for (const l of W.links) {
+          const pa = projMap.get(l.source), pb = projMap.get(l.target);
+          if (!pa || !pb) continue;
+          const isHot = activeFocus && (l.source === activeFocus || l.target === activeFocus);
+          ctx.beginPath();
+          ctx.moveTo(pa.sx, pa.sy);
+          ctx.lineTo(pb.sx, pb.sy);
+          if (isHot) {
+            ctx.strokeStyle = l.type === "SUMMARIZES" ? "#f59e0b" : "#4ea1ff";
+            ctx.lineWidth = 1.8;
+          } else {
+            ctx.strokeStyle = activeFocus ? "rgba(120,150,195,0.05)" : (l.type === "SUMMARIZES" ? "rgba(245,158,11,0.28)" : "rgba(125,160,210,0.16)");
+            ctx.lineWidth = 0.85;
+          }
+          ctx.stroke();
+        }
+      }
+
+      // Painter's sort: farthest to nearest
+      projectedList.sort((a, b) => b.depth - a.depth);
+      W.projected = projectedList;
+
+      for (const item of projectedList) {
+        const n = item.node;
+        const isSel = n.id === W.selectedId;
+        const isHov = n.id === W.hoverId;
+        const isDim = activeFocus && !isSel && !isHov && !focusNbrs.has(n.id);
+        const depthAlpha = Math.max(0.25, Math.min(1.0, 950 / item.depth));
+        ctx.globalAlpha = isDim ? 0.14 : depthAlpha;
+
+        const color = TYPE_COLORS[n.node_type] || "#4ea1ff";
+        const grad = ctx.createRadialGradient(
+          item.sx - item.sr * 0.32, item.sy - item.sr * 0.32, item.sr * 0.12,
+          item.sx, item.sy, item.sr
+        );
+        grad.addColorStop(0, "#ffffff");
+        grad.addColorStop(0.32, color);
+        grad.addColorStop(1, "#09101d");
+
+        ctx.beginPath();
+        ctx.arc(item.sx, item.sy, item.sr, 0, Math.PI * 2);
+        ctx.fillStyle = grad;
+        ctx.fill();
+
+        if (isSel || isHov) {
+          ctx.lineWidth = 2.2;
+          ctx.strokeStyle = "#ffffff";
+          ctx.stroke();
+        }
+
+        const isHub = n.node_type === "book_summary" || n.node_type === "category" || n.node_type === "chapter_summary" || n.node_type === "theme";
+        if (isSel || isHov || (activeFocus && focusNbrs.has(n.id)) || (isHub && item.depth < 920)) {
+          ctx.font = (isSel || isHov ? "700 " : "500 ") + "11px system-ui";
+          ctx.fillStyle = isSel || isHov ? "#ffffff" : "#dce8fa";
+          ctx.fillText((n.title || n.id).slice(0, 32), item.sx + item.sr + 4, item.sy + 3.5);
+        }
+        ctx.globalAlpha = 1.0;
+      }
+
+      requestAnimationFrame(render);
+    }
+
+    function hitTest3D(sx, sy) {
+      // Iterate nearest-first (reverse of painter's order)
+      for (let i = W.projected.length - 1; i >= 0; i--) {
+        const it = W.projected[i];
+        const dx = it.sx - sx, dy = it.sy - sy;
+        const hr = Math.max(6, it.sr + 3);
+        if (dx * dx + dy * dy <= hr * hr) return it.node;
+      }
+      return null;
+    }
+
+    canvas.addEventListener("mousedown", e => {
+      W.dragging = true;
+      W.dragMoved = false;
+      W.lastMouse = { x: e.clientX, y: e.clientY };
+    });
+    window.addEventListener("mousemove", e => {
+      const rect = canvas.getBoundingClientRect();
+      if (W.dragging) {
+        const dx = e.clientX - W.lastMouse.x, dy = e.clientY - W.lastMouse.y;
+        if (Math.abs(dx) + Math.abs(dy) > 3) W.dragMoved = true;
+        W.yaw += dx * 0.0065;
+        W.pitch = Math.max(-1.45, Math.min(1.45, W.pitch + dy * 0.0065));
+        W.lastMouse = { x: e.clientX, y: e.clientY };
+        return;
+      }
+      const hit = hitTest3D(e.clientX - rect.left, e.clientY - rect.top);
+      W.hoverId = hit ? hit.id : null;
+      canvas.style.cursor = hit ? "pointer" : "grab";
+    });
+    window.addEventListener("mouseup", e => {
+      if (W.dragging && !W.dragMoved) {
+        const rect = canvas.getBoundingClientRect();
+        const hit = hitTest3D(e.clientX - rect.left, e.clientY - rect.top);
+        if (hit) inspectNode(hit.id);
+      }
+      W.dragging = false;
+    });
+    canvas.addEventListener("wheel", e => {
+      e.preventDefault();
+      W.dist = Math.max(160, Math.min(1800, W.dist * (e.deltaY > 0 ? 1.1 : 0.91)));
+    }, { passive: false });
+
+    async function inspectNode(nodeId) {
+      W.selectedId = nodeId;
+      const node = W.byId.get(nodeId);
+      if (node) W.goalTarget = { x: node.x, y: node.y, z: node.z };
+      const r = await fetch("/api/graph/node/" + encodeURIComponent(nodeId));
+      const d = await r.json();
+      document.getElementById("inspTitle").textContent = d.title || nodeId;
+      document.getElementById("inspMeta").innerHTML = `<span class="pill">${escHtml(d.node_type)}</span> <span class="pill">${escHtml(d.book_id || "")}</span> ${d.pages && d.pages.length ? "pp. " + d.pages.join(", ") : ""}`;
+
+      const actions = [];
+      if (d.reader_url) actions.push(`<a href="${escHtml(d.reader_url)}"><button class="active-btn">Open in Manual</button></a>`);
+      if (d.studio_url) actions.push(`<a href="${escHtml(d.studio_url)}"><button>Open Page in Studio</button></a>`);
+      actions.push(`<button onclick="focusEgo('${escHtml(nodeId)}')">Center 3D Ego</button>`);
+
+      const nbrs = (d.neighbors || []).slice(0, 18);
+      document.getElementById("inspBody").innerHTML = `
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">${actions.join("")}</div>
+        ${(d.categories || []).length ? `<div style="margin-bottom:6px;">${d.categories.map(c => `<span class="pill">${escHtml(c)}</span>`).join("")}</div>` : ""}
+        ${(d.themes || []).length ? `<div style="margin-bottom:8px;">${d.themes.map(t => `<span class="pill" style="background:#134e4a;color:#99f6e4;">${escHtml(t)}</span>`).join("")}</div>` : ""}
+        <div class="md-box">${escHtml(d.content_markdown || "(No content)")}</div>
+        ${nbrs.length ? `<h4 style="margin:12px 0 6px;color:var(--muted);font-size:11px;text-transform:uppercase;">Connected Nodes (${nbrs.length})</h4>` + nbrs.map(n => `<button class="nbr-btn" onclick="inspectNode('${escHtml(n.id)}')"><b>${escHtml(n.relation)}</b> → ${escHtml(n.id)}</button>`).join("") : ""}
+      `;
+    }
+
+    window.focusEgo = function(nodeId) { W.centerId = nodeId; loadGraph(); };
+    window.inspectNode = inspectNode;
+
+    document.getElementById("btnLoad").onclick = () => { W.centerId = null; loadGraph(); };
+    document.getElementById("btnReset").onclick = () => { W.centerId = null; W.goalTarget = { x: 0, y: 0, z: 0 }; W.dist = 680; document.getElementById("qInput").value = ""; loadGraph(); };
+    document.getElementById("qInput").addEventListener("keydown", e => { if (e.key === "Enter") { W.centerId = null; loadGraph(); } });
+    document.getElementById("btnTension3d").onclick = () => setMode("tension");
+    document.getElementById("btnPca3d").onclick = () => setMode("pca");
+    document.getElementById("btnPlanes3d").onclick = () => setMode("planes");
+    document.getElementById("chkHubs").onchange = loadGraph;
+    document.getElementById("limitSel").onchange = loadGraph;
+
+    loadGraph();
+    requestAnimationFrame(render);
+  </script>
+</body>
+</html>

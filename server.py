@@ -30,7 +30,13 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src.book_compositor import BOOK_ROLES, compose_book_package, load_book_meta, save_book_meta
 from src.book_cursor import BookCursor, DecoderConfig, DivideAndConquerDecoder, OllamaClient, polish_page_markdown
+from src.book_summarizer import (
+    build_library_catalog,
+    build_summary_graph_nodes_and_edges,
+    summarize_book_package,
+)
 from src.image_recreator import (
     DEFAULT_IMAGE_MODEL,
     STYLE_MOD_PRESETS,
@@ -43,12 +49,23 @@ from src.layout_engine import HybridLayoutEngine, LayoutConfig
 from src.map_grid_extractor import render_map_spec_svg
 from src.pdf_loader import extract_pdf_pages, parse_page_spec
 from src.prereader import BookPreReader
+from src.qa_agents import (
+    audit_book_continuity,
+    audit_page_deterministic,
+    clear_infra_false_flags,
+    heal_page_autonomous,
+)
+from src.rationalizer import apply_rationalization_fixes, rationalize_page
 from src.semantic_index import DEFAULT_EMBED_URL, Embedder768, RulesKnowledgeBase
 
 BOOKS_DIR = ROOT / "books"
 WORKSPACE_DIR = ROOT / "workspace"
+KNOWLEDGE_DIR = ROOT / "knowledge"
 STUDIO_HTML = ROOT / "tools" / "studio.html"
-KB_PATH = ROOT / "knowledge" / "dnd_rules.db"
+READER_HTML = ROOT / "tools" / "reader.html"
+GRAPH_2D_HTML = ROOT / "tools" / "graph_2d.html"
+GRAPH_3D_HTML = ROOT / "tools" / "graph_3d.html"
+KB_PATH = KNOWLEDGE_DIR / "dnd_rules.db"
 DEFAULT_VLM_URL = "http://192.168.0.9:11434"
 DEFAULT_OLLAMA_URL = DEFAULT_VLM_URL  # Backward-compatible alias
 
@@ -476,6 +493,7 @@ class LayoutSaveRequest(BaseModel):
 
 class DecodeRequest(BaseModel):
     block_id: Optional[str] = None
+    only_changed: bool = False
     ollama_url: str = DEFAULT_OLLAMA_URL
     force: bool = True
 
@@ -505,6 +523,17 @@ class JobStartRequest(BaseModel):
 class PolishRequest(BaseModel):
     ollama_url: str = DEFAULT_VLM_URL
     model: str = "gemma4:latest"
+
+
+class RationalizeRequest(BaseModel):
+    ollama_url: str = DEFAULT_VLM_URL
+    model: str = "gemma4:latest"
+    auto_flag: bool = True
+
+
+class RationalizeApplyRequest(BaseModel):
+    fix_indices: Optional[list[int]] = None  # None = apply all proposed fixes
+    fixes: Optional[list[dict[str, Any]]] = None  # Optional direct fix override list
 
 
 class PreReadRequest(BaseModel):
@@ -1133,6 +1162,22 @@ def api_save_layout(book_id: str, pnum: int, req: LayoutSaveRequest):
         return _save_layout_locked(book_id, pnum, req)
 
 
+def _block_role_content_mismatch(role: str, prev: Optional[dict[str, Any]]) -> bool:
+    """Detects stale content whose format contradicts the block's current role (e.g. illustration holding old prose)."""
+    if not prev:
+        return True
+    content = (prev.get("content") or "").strip()
+    if not content:
+        return True
+    if role in ("illustration", "diagram", "map"):
+        return (not prev.get("asset_path")) or ("assets/" not in content)
+    if role in ("paragraph", "header", "caption", "footnote", "note_or_legend"):
+        return content.startswith("![") and "assets/" in content
+    if role == "table":
+        return "|" not in content
+    return False
+
+
 def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest):
     dirs = get_book_dirs(book_id)
     pid = f"p-{pnum}"
@@ -1190,7 +1235,7 @@ def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest):
     layout["page_metadata"]["human_edited_layout"] = True
     _atomic_write_json(lpath, layout)
 
-    # Keep decoded JSON roles/order/printed_page synchronized if already decoded
+    # Keep decoded JSON roles/order/printed_page synchronized & mark ONLY new/modified blocks as `needs_reocr`
     dpath = dirs["decoded"] / f"decoded_{pid}.json"
     decoded = None
     if dpath.exists():
@@ -1198,24 +1243,43 @@ def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest):
         if req.printed_page is not None:
             decoded["printed_page"] = req.printed_page
         old_by_id = {b["id"].split(":")[-1]: b for b in decoded.get("blocks", [])}
+        old_order = [b["id"].split(":")[-1] for b in decoded.get("blocks", [])]
         new_dec_blocks = []
+        any_needs_reocr = False
         for lb in body_blks:
-            prev = old_by_id.get(lb["id"], {})
+            prev = old_by_id.get(lb["id"])
+            is_new_or_empty = not prev or not (prev.get("content") or "").strip()
+            bbox_changed = bool(prev) and (
+                prev.get("bbox") != lb["bbox"] or prev.get("highres_bbox") != lb["meta"]["highres_bbox"]
+            )
+            role_changed = bool(prev) and (prev.get("role") != lb["role"]) and not (
+                lb["role"] == "illustration" and prev.get("role") in ("diagram", "map")
+            )
+            orient_changed = bool(prev) and ((prev.get("orientation_deg") or 0) != (lb.get("orientation_deg") or 0))
+            content_mismatch = _block_role_content_mismatch(lb["role"], prev)
+            needs_reocr = bool((prev or {}).get("needs_reocr")) or is_new_or_empty or bbox_changed or role_changed or orient_changed or content_mismatch
+            if needs_reocr:
+                any_needs_reocr = True
             new_dec_blocks.append(
                 {
-                    **prev,
+                    **(prev or {}),
                     "id": f"{pid}:{lb['id']}",
                     "role": lb["role"],
                     "reading_order": lb["reading_order"],
                     "bbox": lb["bbox"],
                     "highres_bbox": lb["meta"]["highres_bbox"],
                     "orientation_deg": lb["orientation_deg"],
-                    "content": prev.get("content", ""),
+                    "content": (prev or {}).get("content", ""),
+                    "needs_reocr": needs_reocr,
                 }
             )
+        new_order = [lb["id"] for lb in body_blks]
+        if any_needs_reocr or new_order != old_order:
+            decoded.pop("polished_markdown", None)
+            decoded.pop("polish_stats", None)
         decoded["blocks"] = new_dec_blocks
-        decoded["layout_dirty"] = True
-        dpath.write_text(json.dumps(decoded, indent=2, ensure_ascii=False), encoding="utf-8")
+        decoded["layout_dirty"] = any_needs_reocr
+        _atomic_write_json(dpath, decoded)
 
     if req.review_status is not None or req.review_note is not None:
         rstate = load_review_state(book_id)
@@ -1268,6 +1332,10 @@ def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
                 hints = cursor._build_cursor_hints(snap_doc.get("printed_page") or pnum)
                 if snap_doc.get("running_headers"):
                     hints["breadcrumb_str"] = " > ".join(snap_doc["running_headers"])
+                else:
+                    # Never inherit stale cursor_state.json breadcrumb from an unrelated page (e.g., p-158 on p-1/p-2)
+                    hints["breadcrumb_str"] = f"{book_id.upper()} p.{snap_doc.get('printed_page') or pnum}"
+                hints["prev_tail"] = ""
                 dec = decoder.decode_block(hi_img, target_blk, hints, dirs["assets"], pid)
 
         # Re-read the FRESHEST decoded_p-*.json under page lock and merge ONLY this block!
@@ -1285,6 +1353,7 @@ def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
                         "bbox": target_blk["bbox"],
                         "highres_bbox": target_blk["meta"]["highres_bbox"],
                         "orientation_deg": target_blk.get("orientation_deg", 0),
+                        "needs_reocr": False,
                     }
                     replaced = True
                     break
@@ -1304,23 +1373,139 @@ def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
                             "printed_page": page_doc.get("printed_page"),
                             "running_headers": page_doc.get("running_headers", []),
                         },
+                        "needs_reocr": False,
                         **dec,
                     }
                 )
                 page_doc["blocks"].sort(key=lambda b: b.get("reading_order") or 9999)
 
-            page_doc["layout_dirty"] = False
-            dpath.write_text(json.dumps(page_doc, indent=2, ensure_ascii=False), encoding="utf-8")
+            page_doc["layout_dirty"] = any(b.get("needs_reocr") for b in page_doc.get("blocks", []))
+            page_doc.pop("polished_markdown", None)
+            page_doc.pop("polish_stats", None)
+            _atomic_write_json(dpath, page_doc)
         JOBS.log(f"Re-decoded {pid}:{short_id} cleanly ({len(dec.get('content', ''))} chars).")
         return {"ok": True, "decoded": page_doc, "markdown": render_page_markdown(page_doc)}
 
-    # Full single-page decode (serialized on VLM + locked write)
-    JOBS.log(f"Decoding full {pid} ({layout['page_metadata']['total_reading_blocks']} blocks)...")
+    # Incremental Re-OCR: decode ONLY new, undecoded, moved/resized, or role-changed blocks using current saved layout!
+    dpath = dirs["decoded"] / f"decoded_{pid}.json"
+    if req.only_changed and dpath.exists():
+        body_blks = [b for b in layout["blocks"] if b["role"] not in ("running_header", "page_number", "noise")]
+        body_blks.sort(key=lambda b: b.get("reading_order") or 9999)
+
+        with get_page_lock(book_id, pnum):
+            snap_doc = json.loads(dpath.read_text(encoding="utf-8"))
+        prev_by_id = {b["id"].split(":")[-1]: b for b in snap_doc.get("blocks", [])}
+
+        to_decode = []
+        for lb in body_blks:
+            prev = prev_by_id.get(lb["id"])
+            is_missing = not prev or not (prev.get("content") or "").strip()
+            geom_diff = bool(prev) and (
+                prev.get("bbox") != lb["bbox"] or prev.get("highres_bbox") != lb["meta"]["highres_bbox"]
+            )
+            role_diff = bool(prev) and (prev.get("role") != lb["role"]) and not (
+                lb["role"] == "illustration" and prev.get("role") in ("diagram", "map")
+            )
+            orient_diff = bool(prev) and ((prev.get("orientation_deg") or 0) != (lb.get("orientation_deg") or 0))
+            content_mismatch = _block_role_content_mismatch(lb["role"], prev)
+            if is_missing or bool((prev or {}).get("needs_reocr")) or geom_diff or role_diff or orient_diff or content_mismatch:
+                to_decode.append(lb)
+
+        if not to_decode:
+            with get_page_lock(book_id, pnum):
+                snap_doc["layout_dirty"] = False
+                _atomic_write_json(dpath, snap_doc)
+            JOBS.log(f"No new/changed blocks on {pid} (0/{len(body_blks)} needed OCR).")
+            return {
+                "ok": True,
+                "decoded": snap_doc,
+                "markdown": render_page_markdown(snap_doc),
+                "decoded_count": 0,
+                "skipped_count": len(body_blks),
+            }
+
+        JOBS.log(f"Decoding {len(to_decode)}/{len(body_blks)} new/changed blocks on {pid} (skipping {len(body_blks) - len(to_decode)} unchanged)...")
+        hi_path = Path(layout["page_metadata"]["highres_path"])
+        fresh_results: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        with _VLM_DECODE_LOCK:
+            with Image.open(hi_path) as hi_img:
+                hints = cursor._build_cursor_hints(snap_doc.get("printed_page") or pnum)
+                if snap_doc.get("running_headers"):
+                    hints["breadcrumb_str"] = " > ".join(snap_doc["running_headers"])
+                else:
+                    # Never inherit stale cursor_state.json breadcrumb from an unrelated page
+                    hints["breadcrumb_str"] = f"{book_id.upper()} p.{snap_doc.get('printed_page') or pnum}"
+                hints["prev_tail"] = ""
+                for lb in to_decode:
+                    dec = decoder.decode_block(hi_img, lb, hints, dirs["assets"], pid)
+                    fresh_results[lb["id"]] = (lb, dec)
+
+        with get_page_lock(book_id, pnum):
+            page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+            cur_by_id = {b["id"].split(":")[-1]: b for b in page_doc.get("blocks", [])}
+            merged_blocks = []
+            for lb in body_blks:
+                sid = lb["id"]
+                full_id = f"{pid}:{sid}"
+                if sid in fresh_results:
+                    _, dec = fresh_results[sid]
+                    eff_role = dec.get("visual_type") if (lb["role"] == "illustration" and dec.get("visual_type") in ("diagram", "map")) else lb["role"]
+                    prev = cur_by_id.get(sid) or {}
+                    merged_blocks.append(
+                        {
+                            "breadcrumb": page_doc.get("running_headers", []),
+                            "citation": {
+                                "book_id": book_id,
+                                "pdf_page": pnum,
+                                "printed_page": page_doc.get("printed_page"),
+                                "running_headers": page_doc.get("running_headers", []),
+                            },
+                            **prev,
+                            **dec,
+                            "id": full_id,
+                            "role": eff_role,
+                            "reading_order": lb["reading_order"],
+                            "bbox": lb["bbox"],
+                            "highres_bbox": lb["meta"]["highres_bbox"],
+                            "orientation_deg": lb.get("orientation_deg", 0),
+                            "needs_reocr": False,
+                        }
+                    )
+                else:
+                    prev = cur_by_id.get(sid)
+                    if prev:
+                        merged_blocks.append(
+                            {
+                                **prev,
+                                "reading_order": lb["reading_order"],
+                                "needs_reocr": False,
+                            }
+                        )
+            page_doc["blocks"] = merged_blocks
+            page_doc["layout_dirty"] = False
+            page_doc.pop("polished_markdown", None)
+            page_doc.pop("polish_stats", None)
+            _atomic_write_json(dpath, page_doc)
+
+        skipped = len(body_blks) - len(to_decode)
+        JOBS.log(f"Done incremental {pid}: decoded {len(to_decode)} changed blocks (skipped {skipped} unchanged).")
+        return {
+            "ok": True,
+            "decoded": page_doc,
+            "markdown": render_page_markdown(page_doc),
+            "decoded_count": len(to_decode),
+            "skipped_count": skipped,
+        }
+
+    # Full single-page decode using current saved layout (serialized on VLM + locked write)
+    JOBS.log(f"Decoding full {pid} ({layout['page_metadata']['total_reading_blocks']} blocks using saved layout)...")
     with _VLM_DECODE_LOCK:
         page_doc = cursor.read_page(pnum, layout, force=req.force)
     with get_page_lock(book_id, pnum):
+        for b in page_doc.get("blocks", []):
+            b["needs_reocr"] = False
         page_doc["layout_dirty"] = False
-        (dirs["decoded"] / f"decoded_{pid}.json").write_text(json.dumps(page_doc, indent=2, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_json(dpath, page_doc)
     JOBS.log(f"Done {pid} -> printed p.{page_doc.get('printed_page')} ({len(page_doc.get('blocks', []))} blocks).")
     return {"ok": True, "decoded": page_doc, "markdown": render_page_markdown(page_doc)}
 
@@ -1444,8 +1629,144 @@ def api_revert_polish(book_id: str, pnum: int):
         page_doc = json.loads(dpath.read_text(encoding="utf-8"))
         page_doc.pop("polished_markdown", None)
         page_doc.pop("polish_stats", None)
-        dpath.write_text(json.dumps(page_doc, indent=2, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_json(dpath, page_doc)
     return {"ok": True, "decoded": page_doc, "markdown": render_page_markdown(page_doc, use_polished=False)}
+
+
+@app.post("/api/books/{book_id}/page/{pnum}/rationalize")
+def api_rationalize_page(book_id: str, pnum: int, req: RationalizeRequest):
+    """
+    Runs the Rationalization Agent (OpenCV uncovered-ink audit + fast gemma4 coherence audit)
+    to ask 'does this page make sense?' and propose deterministic, human-confirmable fixes.
+    """
+    AMBIENT.note_activity(book_id)
+    dirs = get_book_dirs(book_id)
+    pid = f"p-{pnum}"
+    layout = ensure_page_layout(book_id, pnum, force=False)
+    dpath = dirs["decoded"] / f"decoded_{pid}.json"
+    if not dpath.exists():
+        raise HTTPException(status_code=400, detail="Decode this page first before running Rationalize.")
+
+    with get_page_lock(book_id, pnum):
+        snap_doc = json.loads(dpath.read_text(encoding="utf-8"))
+
+    cli = OllamaClient(req.ollama_url, timeout_s=120)
+    if not cli.is_reachable():
+        raise HTTPException(status_code=503, detail=f"Ollama not reachable at {req.ollama_url}")
+    model = cli.resolve_model(req.model, ["gemma4:latest", "qwen2.5-coder:latest"])
+
+    work_path = Path(layout["page_metadata"].get("source_path") or "")
+    work_img = None
+    try:
+        if work_path.exists():
+            work_img = Image.open(work_path).convert("RGB")
+        JOBS.log(f"Rationalizing {pid} via {model} (OpenCV coverage + coherence audit)...")
+        with _VLM_DECODE_LOCK:
+            report = rationalize_page(layout, snap_doc, work_img, cli, model=model)
+    finally:
+        if work_img is not None:
+            work_img.close()
+
+    with get_page_lock(book_id, pnum):
+        page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+        page_doc["rationalization"] = report
+        _atomic_write_json(dpath, page_doc)
+
+    # Auto-flag unreviewed pages as `Needs Fix` when real issues are detected (never un-verifies human-verified pages)
+    rstate = load_review_state(book_id)
+    cur_rev = rstate.get(pid, {"status": "unreviewed", "note": ""})
+    if req.auto_flag and not report.get("makes_sense") and cur_rev.get("status", "unreviewed") != "verified":
+        cur_rev["status"] = "flagged"
+        cur_rev["note"] = f"Rationalizer: {report.get('verdict', 'Issues detected')}"
+        rstate[pid] = cur_rev
+        save_review_state(book_id, rstate)
+
+    JOBS.log(
+        f"Rationalized {pid} ({report['elapsed_s']}s): makes_sense={report['makes_sense']}, "
+        f"proposals={len(report.get('proposed_fixes') or [])}."
+    )
+    return {"ok": True, "rationalization": report, "decoded": page_doc, "review": cur_rev}
+
+
+@app.post("/api/books/{book_id}/page/{pnum}/rationalize/apply")
+def api_apply_rationalization(book_id: str, pnum: int, req: RationalizeApplyRequest):
+    """
+    Applies ONLY user-approved rationalization fixes deterministically to `layout_p-*.json`
+    and syncs `decoded_p-*.json` (`needs_reocr=True` on touched/new blocks), ready for `Decode Changed`.
+    """
+    AMBIENT.note_activity(book_id)
+    dirs = get_book_dirs(book_id)
+    pid = f"p-{pnum}"
+    dpath = dirs["decoded"] / f"decoded_{pid}.json"
+    if not dpath.exists():
+        raise HTTPException(status_code=404, detail="Page has not been decoded yet")
+
+    with get_page_lock(book_id, pnum):
+        layout = ensure_page_layout(book_id, pnum, force=False)
+        page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+        all_props = list((page_doc.get("rationalization") or {}).get("proposed_fixes") or [])
+
+        if req.fixes is not None:
+            chosen = list(req.fixes)
+        elif req.fix_indices is not None:
+            chosen = [all_props[i] for i in req.fix_indices if 0 <= i < len(all_props)]
+        else:
+            chosen = all_props
+
+        if not chosen:
+            raise HTTPException(status_code=400, detail="No rationalization fixes selected to apply.")
+
+        work_path = Path(layout["page_metadata"].get("source_path") or "")
+        work_img = Image.open(work_path).convert("RGB") if work_path.exists() else None
+        try:
+            updated_blocks, force_reocr_ids, applied_log = apply_rationalization_fixes(layout, chosen, work_img=work_img)
+        finally:
+            if work_img is not None:
+                work_img.close()
+
+        save_res = _save_layout_locked(
+            book_id,
+            pnum,
+            LayoutSaveRequest(
+                blocks=updated_blocks,
+                printed_page=page_doc.get("printed_page"),
+            ),
+        )
+
+        dec_now = json.loads(dpath.read_text(encoding="utf-8"))
+        force_set = set(force_reocr_ids)
+        for b in dec_now.get("blocks", []):
+            if b["id"].split(":")[-1] in force_set:
+                b["needs_reocr"] = True
+        dec_now["layout_dirty"] = any(b.get("needs_reocr") for b in dec_now.get("blocks", []))
+        dec_now.pop("rationalization", None)
+        dec_now["last_rationalization_applied"] = {"applied": applied_log, "timestamp": int(time.time())}
+        _atomic_write_json(dpath, dec_now)
+
+    needs_decode_cnt = sum(1 for b in dec_now.get("blocks", []) if b.get("needs_reocr") or not (b.get("content") or "").strip())
+    JOBS.log(f"Applied {len(applied_log)} rationalization fix(es) on {pid} ({needs_decode_cnt} block(s) ready for Decode Changed).")
+    return {
+        "ok": True,
+        "applied": applied_log,
+        "layout": save_res["layout"],
+        "decoded": dec_now,
+        "markdown": render_page_markdown(dec_now),
+        "needs_decode_count": needs_decode_cnt,
+    }
+
+
+@app.delete("/api/books/{book_id}/page/{pnum}/rationalize")
+def api_dismiss_rationalization(book_id: str, pnum: int):
+    dirs = get_book_dirs(book_id)
+    pid = f"p-{pnum}"
+    dpath = dirs["decoded"] / f"decoded_{pid}.json"
+    if not dpath.exists():
+        return {"ok": True}
+    with get_page_lock(book_id, pnum):
+        page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+        page_doc.pop("rationalization", None)
+        _atomic_write_json(dpath, page_doc)
+    return {"ok": True, "decoded": page_doc}
 
 
 # ======================================================================
@@ -1605,7 +1926,28 @@ def api_start_job(req: JobStartRequest):
             JOBS.log(f"Connected VLM {req.ollama_url} ({decoder.ocr_model} / {decoder.vision_model}, think=False)")
 
         error_count = 0
-        for idx, pnum in enumerate(page_list):
+        def _is_infra_error(exc: Exception) -> bool:
+            msg = str(exc).lower()
+            if isinstance(exc, (ConnectionError, TimeoutError)):
+                return True
+            return any(
+                tok in msg
+                for tok in (
+                    "httpconnectionpool",
+                    "max retries exceeded",
+                    "connection refused",
+                    "actively refused",
+                    "read timed out",
+                    "connect timeout",
+                    "502 bad gateway",
+                    "503 service unavailable",
+                    "504 gateway",
+                )
+            )
+
+        idx = 0
+        while idx < len(page_list):
+            pnum = page_list[idx]
             if JOBS.stop_event.is_set():
                 JOBS.log(f"Paused cleanly before p-{pnum}.")
                 break
@@ -1644,17 +1986,36 @@ def api_start_job(req: JobStartRequest):
                                 pdoc["polished_markdown"] = pres["markdown"]
                                 pdoc["polish_stats"] = pres["stats"]
                                 JOBS.log(f"Auto-polished {pid} (fidelity={pres['stats']['numeric_fidelity']*100:.1f}%)")
-                        dpath.write_text(json.dumps(pdoc, indent=2, ensure_ascii=False), encoding="utf-8")
+                        _atomic_write_json(dpath, pdoc)
                         JOBS.log(f"Done {pid} -> printed p.{pdoc.get('printed_page')} | glossary={len(cursor.state.live_glossary)} terms")
             except Exception as exc:
+                if _is_infra_error(exc) and decoder is not None:
+                    JOBS.log(
+                        f"CIRCUIT BREAKER on {pid}: LAN VLM unreachable ({exc}). "
+                        "NOT flagging page! Waiting up to 60s for host recovery..."
+                    )
+                    recovered = False
+                    for _wait in range(6):
+                        if JOBS.stop_event.is_set():
+                            break
+                        time.sleep(10)
+                        if decoder.client.is_reachable():
+                            recovered = True
+                            JOBS.log(f"VLM recovered at {req.ollama_url}! Retrying {pid}...")
+                            break
+                    if recovered:
+                        continue  # Retry same page without incrementing idx!
+                    JOBS.log(f"Circuit breaker paused job cleanly at {pid} (host still offline; 0 false flags created).")
+                    break
                 error_count += 1
                 JOBS.log(f"ERROR on {pid}: {exc} (auto-flagged; continuing to next page)")
                 rstate = load_review_state(req.book_id)
                 rstate[pid] = {"status": "flagged", "note": f"Auto-error: {exc}"}
                 save_review_state(req.book_id, rstate)
 
+            idx += 1
             with JOBS.lock:
-                JOBS.state["completed"] = idx + 1
+                JOBS.state["completed"] = idx
 
         if not JOBS.stop_event.is_set() and req.mode != "layout_only":
             JOBS.log(f"Assembling book.md + rebuilding 768-d semantic index on {req.embed_url}...")
@@ -1710,19 +2071,528 @@ def api_search(
     q: str = Query(..., min_length=1),
     book_id: Optional[str] = None,
     top_k: int = 5,
+    mode: str = "fast",
     embed_url: str = DEFAULT_EMBED_URL,
 ):
     if not KB_PATH.exists():
         return {"results": [], "message": "Knowledge base not built yet."}
     kb = RulesKnowledgeBase(KB_PATH, embedder=get_cached_embedder(embed_url))
-    hits = kb.search_rules(q, book_id=book_id or None, top_k=top_k)
-    return {"query": q, "results": hits}
+    hits = kb.search_rules(q, book_id=book_id or None, top_k=top_k, mode=mode)
+    return {"query": q, "mode": mode, "results": hits}
+
+
+# ======================================================================
+# Stage 3: Pageless Manual Compositor, Map-Reduce Summarizer, Library & 2D/3D Graph
+# ======================================================================
+class ComposeRequest(BaseModel):
+    art_mode: str = "active"
+    single_file: bool = True
+    book_role: Optional[str] = None
+
+
+class BookMetaRequest(BaseModel):
+    book_role: str = "core_rules"
+    display_title: Optional[str] = None
+    edition: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class SummarizeRequest(BaseModel):
+    ollama_url: str = DEFAULT_VLM_URL
+    embed_url: str = DEFAULT_EMBED_URL
+    model: str = "gemma4:latest"
+    force: bool = False
+    extractive_only: bool = False
+    book_role: Optional[str] = None
+    run_async: bool = False
+
+
+@app.get("/reader", response_class=HTMLResponse)
+def serve_reader():
+    if not READER_HTML.exists():
+        raise HTTPException(status_code=404, detail="reader.html not found")
+    return READER_HTML.read_text(encoding="utf-8")
+
+
+@app.get("/graph", response_class=HTMLResponse)
+def serve_graph_2d():
+    if not GRAPH_2D_HTML.exists():
+        raise HTTPException(status_code=404, detail="graph_2d.html not found")
+    return GRAPH_2D_HTML.read_text(encoding="utf-8")
+
+
+@app.get("/graph3d", response_class=HTMLResponse)
+def serve_graph_3d():
+    if not GRAPH_3D_HTML.exists():
+        raise HTTPException(status_code=404, detail="graph_3d.html not found")
+    return GRAPH_3D_HTML.read_text(encoding="utf-8")
+
+
+@app.put("/api/books/{book_id}/meta")
+def api_update_book_meta(book_id: str, req: BookMetaRequest):
+    if req.book_role not in BOOK_ROLES:
+        raise HTTPException(status_code=400, detail=f"Invalid book_role; expected one of {BOOK_ROLES}")
+    dirs = get_book_dirs(book_id)
+    meta = load_book_meta(dirs["root"], book_id)
+    meta["book_role"] = req.book_role
+    if req.display_title is not None:
+        meta["display_title"] = req.display_title.strip() or meta["display_title"]
+    if req.edition is not None:
+        meta["edition"] = req.edition.strip() or meta["edition"]
+    if req.notes is not None:
+        meta["notes"] = req.notes
+    save_book_meta(dirs["root"], meta)
+    build_library_catalog(WORKSPACE_DIR, KNOWLEDGE_DIR)
+    return {"ok": True, "meta": meta}
+
+
+@app.post("/api/books/{book_id}/compose")
+def api_compose_book(book_id: str, req: Optional[ComposeRequest] = None):
+    req = req or ComposeRequest()
+    dirs = get_book_dirs(book_id)
+    rstate = load_review_state(book_id)
+    total_pages = None
+    try:
+        pdf_path = get_book_pdf(book_id)
+        if pdf_path and pdf_path.exists():
+            doc = pdfium.PdfDocument(str(pdf_path))
+            total_pages = len(doc)
+            doc.close()
+    except Exception:
+        total_pages = None
+    try:
+        manifest = compose_book_package(
+            book_id=book_id,
+            book_root=dirs["root"],
+            art_mode=req.art_mode,
+            single_file=req.single_file,
+            book_role_override=req.book_role,
+            review_state=rstate,
+            total_book_pages=total_pages,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    catalog = build_library_catalog(WORKSPACE_DIR, KNOWLEDGE_DIR)
+    JOBS.log(
+        f"Composed pageless manual for {book_id}: {manifest['stats']['chapters']} chapters, "
+        f"{manifest['stats']['tables']} tables, {manifest['stats']['citations']} citations."
+    )
+    return {"ok": True, "manifest": manifest, "library_books": catalog["total_books"]}
+
+
+def _run_summarize_and_index(book_id: str, req: SummarizeRequest) -> dict[str, Any]:
+    dirs = get_book_dirs(book_id)
+    res = summarize_book_package(
+        book_id=book_id,
+        book_root=dirs["root"],
+        ollama_url=req.ollama_url,
+        model=req.model,
+        force=req.force,
+        extractive_only=req.extractive_only,
+        book_role_override=req.book_role,
+        log_cb=JOBS.log,
+        stop_check=JOBS.stop_event.is_set,
+    )
+
+    # Index Level 1/2/3 summaries as 768-d vectors + SUMMARIZES edges if embedder reachable
+    index_stats: Optional[dict[str, Any]] = None
+    try:
+        embedder = get_cached_embedder(req.embed_url)
+        kb = RulesKnowledgeBase(KB_PATH, embedder=embedder)
+        leaves = kb.get_leaf_nodes(book_id)
+        s_nodes, s_edges = build_summary_graph_nodes_and_edges(book_id, res, existing_leaf_nodes=leaves)
+        index_stats = kb.upsert_summary_nodes(book_id, s_nodes, s_edges)
+        JOBS.log(
+            f"Indexed Map-Reduce pyramid for {book_id}: {index_stats['summary_nodes_indexed']} summary nodes, "
+            f"{index_stats['summary_edges_indexed']} SUMMARIZES edges."
+        )
+    except Exception as exc:
+        JOBS.log(f"Summary vector upsert skipped ({exc})")
+
+    build_library_catalog(WORKSPACE_DIR, KNOWLEDGE_DIR)
+    return {
+        "book_id": book_id,
+        "book_role": res["book_role"],
+        "mode": res["mode"],
+        "sections_total": res["sections_total"],
+        "sections_computed": res["sections_computed"],
+        "sections_cached": res["sections_cached"],
+        "chapters_total": res["chapters_total"],
+        "chapters_computed": res["chapters_computed"],
+        "chapters_cached": res["chapters_cached"],
+        "book_brief": res["book_brief"],
+        "index_stats": index_stats,
+    }
+
+
+@app.post("/api/books/{book_id}/summarize")
+def api_summarize_book(book_id: str, req: Optional[SummarizeRequest] = None):
+    req = req or SummarizeRequest()
+    if req.run_async:
+        def worker():
+            JOBS.log(f"Starting Map-Reduce summarization for {book_id} (role={req.book_role or 'auto'}, extractive_only={req.extractive_only})...")
+            _run_summarize_and_index(book_id, req)
+            JOBS.log(f"Map-Reduce summarization finished for {book_id}.")
+
+        started = JOBS.start(worker, mode="summarize", book_id=book_id, total=1)
+        if not started:
+            raise HTTPException(status_code=409, detail="Another background job is already running.")
+        return {"ok": True, "async": True, "job": JOBS.snapshot()}
+
+    try:
+        summary = _run_summarize_and_index(book_id, req)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "async": False, "summary": summary}
+
+
+@app.get("/api/books/{book_id}/package")
+def api_get_book_package(book_id: str):
+    dirs = get_book_dirs(book_id)
+    pkg_dir = dirs["root"] / "package"
+    manifest_path = pkg_dir / "manifest.json"
+    brief_path = pkg_dir / "summaries" / "book_brief.json"
+    reg_path = pkg_dir / "citation_registry.json"
+    ch_sum_dir = pkg_dir / "summaries" / "chapters"
+
+    meta = load_book_meta(dirs["root"], book_id)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else None
+    brief = json.loads(brief_path.read_text(encoding="utf-8")) if brief_path.exists() else None
+    ch_dossiers = []
+    if ch_sum_dir.exists():
+        for p in sorted(ch_sum_dir.glob("*.json")):
+            try:
+                ch_dossiers.append(json.loads(p.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+    citations_count = 0
+    if reg_path.exists():
+        try:
+            citations_count = len(json.loads(reg_path.read_text(encoding="utf-8")).get("by_uri") or {})
+        except Exception:
+            pass
+    return {
+        "book_id": book_id,
+        "meta": meta,
+        "book_roles": list(BOOK_ROLES),
+        "packaged": manifest is not None,
+        "manifest": manifest,
+        "book_brief": brief,
+        "chapter_dossiers": ch_dossiers,
+        "citations_count": citations_count,
+    }
+
+
+@app.get("/api/books/{book_id}/manual/{rel_path:path}")
+def api_serve_manual_file(book_id: str, rel_path: str):
+    dirs = get_book_dirs(book_id)
+    manual_root = (dirs["root"] / "package" / "manual").resolve()
+    target = (manual_root / rel_path).resolve()
+    if not str(target).startswith(str(manual_root)) or not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail=f"Manual file not found: {rel_path}")
+    ext = target.suffix.lower()
+    if ext == ".md":
+        return Response(content=target.read_text(encoding="utf-8"), media_type="text/markdown; charset=utf-8")
+    if ext == ".svg":
+        return Response(content=target.read_text(encoding="utf-8"), media_type="image/svg+xml")
+    return FileResponse(target)
+
+
+@app.get("/api/library")
+def api_get_library():
+    catalog = build_library_catalog(WORKSPACE_DIR, KNOWLEDGE_DIR)
+    return catalog
+
+
+@app.get("/api/resolve")
+def api_resolve_uri(uri: str = Query(..., min_length=5)):
+    """Resolves a canonical `gygaix://<book_id>/...` URI into manual link, citation, and pushable media payload."""
+    m = re.match(r"^gygaix://([^/]+)(?:/(.*))?$", uri.strip())
+    if not m:
+        raise HTTPException(status_code=400, detail="URI must start with gygaix://<book_id>")
+    book_id = m.group(1)
+    dirs = get_book_dirs(book_id)
+    reg_path = dirs["root"] / "package" / "citation_registry.json"
+    if not reg_path.exists():
+        raise HTTPException(status_code=404, detail=f"Book '{book_id}' is not composed yet.")
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    entry = (reg.get("by_uri") or {}).get(uri.strip())
+    if not entry:
+        # Handle root book URI
+        if uri.strip() == f"gygaix://{book_id}":
+            return {
+                "ok": True,
+                "uri": uri.strip(),
+                "type": "book",
+                "book_id": book_id,
+                "manual_url": f"/reader?book={book_id}&file=README.md",
+            }
+        raise HTTPException(status_code=404, detail=f"URI not found in {book_id}: {uri}")
+    mpath = entry.get("manual_path") or "README.md"
+    fpart, _, anchor = mpath.partition("#")
+    return {
+        "ok": True,
+        **entry,
+        "reader_url": f"/reader?book={book_id}&file={fpart}" + (f"#{anchor}" if anchor else ""),
+        "raw_manual_url": f"/api/books/{book_id}/manual/{fpart}",
+    }
+
+
+@app.get("/api/graph/subgraph")
+def api_graph_subgraph(
+    book_id: Optional[str] = None,
+    node_types: Optional[str] = None,
+    edge_types: Optional[str] = None,
+    q: Optional[str] = None,
+    center_id: Optional[str] = None,
+    depth: int = 2,
+    limit: int = 260,
+    include_hubs: bool = True,
+    include_3d: bool = True,
+    embed_url: str = DEFAULT_EMBED_URL,
+):
+    if not KB_PATH.exists():
+        return {"nodes": [], "links": [], "meta": {"total_db_nodes": 0, "books": [], "node_types": [], "edge_types": []}}
+    kb = RulesKnowledgeBase(KB_PATH, embedder=get_cached_embedder(embed_url))
+    nt_list = [x.strip() for x in node_types.split(",") if x.strip()] if node_types else None
+    et_list = [x.strip() for x in edge_types.split(",") if x.strip()] if edge_types else None
+    return kb.get_graph_subgraph(
+        book_id=book_id or None,
+        node_types=nt_list,
+        edge_types=et_list,
+        query=q or None,
+        center_id=center_id or None,
+        depth=max(1, min(3, depth)),
+        limit=max(20, min(1200, limit)),
+        include_taxonomy_hubs=include_hubs,
+        include_3d_pca=include_3d,
+    )
+
+
+@app.get("/api/graph/node/{node_id:path}")
+def api_graph_node_detail(node_id: str, embed_url: str = DEFAULT_EMBED_URL):
+    if not KB_PATH.exists():
+        raise HTTPException(status_code=404, detail="Knowledge base not built yet.")
+    kb = RulesKnowledgeBase(KB_PATH, embedder=get_cached_embedder(embed_url))
+    detail = kb.get_node_detail(node_id)
+    if not detail:
+        # Handle virtual taxonomy hub clicks cleanly
+        if node_id.startswith(("category:", "theme:", "cross_book:")):
+            kind, label = node_id.split(":", 1)
+            return {
+                "id": node_id,
+                "book_id": "corpus",
+                "node_type": kind,
+                "title": label.replace("_", " ").title(),
+                "content_markdown": f"Concept hub grouping all rules, tables, and summaries tagged **`{label}`** across the corpus.",
+                "pages": [],
+                "categories": [label] if kind == "category" else [],
+                "themes": [label] if kind == "theme" else [],
+                "neighbors": [],
+            }
+        raise HTTPException(status_code=404, detail=f"Node not found: {node_id}")
+
+    # Enrich with manual reader URL if packaged
+    bid = detail["book_id"]
+    cit = detail.get("citation") or {}
+    if cit.get("manual_path"):
+        fp, _, anc = cit["manual_path"].partition("#")
+        detail["reader_url"] = f"/reader?book={bid}&file={fp}" + (f"#{anc}" if anc else "")
+    elif detail.get("pages"):
+        reg_path = WORKSPACE_DIR / bid / "package" / "citation_registry.json"
+        if reg_path.exists():
+            try:
+                reg = json.loads(reg_path.read_text(encoding="utf-8"))
+                mp = (reg.get("by_printed_page") or {}).get(str(detail["pages"][0]))
+                if mp:
+                    fp, _, anc = mp.partition("#")
+                    detail["reader_url"] = f"/reader?book={bid}&file={fp}" + (f"#{anc}" if anc else "")
+            except Exception:
+                pass
+    if cit.get("pdf_pages"):
+        detail["studio_url"] = f"/?book={bid}&page={cit['pdf_pages'][0]}"
+    elif cit.get("pdf_page"):
+        detail["studio_url"] = f"/?book={bid}&page={cit['pdf_page']}"
+    return detail
+
+
+# ======================================================================
+# P0 + P3 + P4: Autonomous QA Gatekeeper, Self-Healer, Batch Rationalizer & Book Watchdog
+# ======================================================================
+class QASweepRequest(BaseModel):
+    pages: Optional[str] = None
+    allow_vlm: bool = False
+    run_rationalizer: bool = False
+    clear_infra_flags: bool = True
+    check_uncovered_ink: bool = False
+    ollama_url: str = DEFAULT_VLM_URL
+    model: str = "gemma4:latest"
+    run_async: bool = False
+
+
+@app.post("/api/books/{book_id}/clear-infra-flags")
+def api_clear_infra_flags(book_id: str):
+    """Clears false `flagged` statuses created by LAN Ollama outages/timeouts."""
+    rstate = load_review_state(book_id)
+    cleaned, cleared_pids = clear_infra_false_flags(rstate)
+    if cleared_pids:
+        save_review_state(book_id, cleaned)
+        JOBS.log(f"Cleared {len(cleared_pids)} false infra-outage flag(s) on {book_id}: {cleared_pids[:8]}")
+    return {"ok": True, "book_id": book_id, "cleared_count": len(cleared_pids), "cleared_pages": cleared_pids}
+
+
+@app.get("/api/books/{book_id}/watchdog")
+def api_book_watchdog(book_id: str):
+    """Agent 4: Cross-Page Continuity & Book Health Scorecard (~50ms, zero LLM)."""
+    dirs = get_book_dirs(book_id)
+    rstate = load_review_state(book_id)
+    return audit_book_continuity(book_id, dirs["root"], review_state=rstate)
+
+
+def _execute_qa_sweep(book_id: str, req: QASweepRequest) -> dict[str, Any]:
+    dirs = get_book_dirs(book_id)
+    rstate = load_review_state(book_id)
+    cleared_infra: list[str] = []
+    if req.clear_infra_flags:
+        rstate, cleared_infra = clear_infra_false_flags(rstate)
+
+    mpath = dirs["root"] / "book_map.json"
+    book_map = json.loads(mpath.read_text(encoding="utf-8")) if mpath.exists() else None
+    dec_files = sorted(
+        dirs["decoded"].glob("decoded_p-*.json"),
+        key=lambda p: int(re.search(r"p-(\d+)", p.name).group(1)),
+    ) if dirs["decoded"].exists() else []
+    avail_pages = [int(re.search(r"p-(\d+)", f.name).group(1)) for f in dec_files]
+    if req.pages:
+        req_set = set(parse_page_spec(req.pages, max_page=max(avail_pages or [1])) or [])
+        target_pages = [p for p in avail_pages if p in req_set]
+    else:
+        target_pages = avail_pages
+
+    decoder = None
+    if req.allow_vlm:
+        cand = DivideAndConquerDecoder(DecoderConfig(ollama_url=req.ollama_url, enable_thinking=False))
+        if cand.online:
+            decoder = cand
+
+    rat_client = None
+    if req.run_rationalizer:
+        c = OllamaClient(req.ollama_url, timeout_s=180)
+        if c.is_reachable():
+            rat_client = c
+
+    healed_pages: list[dict[str, Any]] = []
+    auto_verified_count = 0
+    flagged_count = 0
+    protected_count = 0
+    rationalized_count = 0
+    total_actions = 0
+
+    for idx, pnum in enumerate(target_pages):
+        if JOBS.stop_event.is_set() and req.run_async:
+            break
+        pid = f"p-{pnum}"
+        cur_entry = rstate.get(pid)
+        res = heal_page_autonomous(
+            book_id=book_id,
+            book_root=dirs["root"],
+            pnum=pnum,
+            review_entry=cur_entry,
+            book_map=book_map,
+            decoder=decoder,
+            allow_vlm=req.allow_vlm,
+            check_uncovered_ink=req.check_uncovered_ink,
+        )
+        if res.get("reason") == "human_protected":
+            protected_count += 1
+            continue
+
+        actions = res.get("actions_taken") or []
+        if actions:
+            total_actions += len(actions)
+            healed_pages.append({"page_id": pid, "actions": actions, "status": res["recommended_status"]})
+
+        rec_st = res.get("recommended_status")
+        if rec_st == "auto_verified":
+            auto_verified_count += 1
+            rstate[pid] = {
+                "status": "auto_verified",
+                "note": (f"Auto-healed ({'; '.join(actions)})" if actions else "Passed Agent 1 Deterministic Gatekeeper"),
+            }
+        elif rec_st == "flagged":
+            # Optional Agent 3 Semantic Rationalizer escalation on unresolved pages
+            issues_after = (res.get("audit_after") or {}).get("issues") or []
+            note_summary = "; ".join(i.get("detail") or i.get("code") for i in issues_after[:3])
+            if rat_client is not None:
+                try:
+                    dpath = dirs["decoded"] / f"decoded_{pid}.json"
+                    layout = ensure_page_layout(book_id, pnum, force=False)
+                    pdoc = json.loads(dpath.read_text(encoding="utf-8"))
+                    rat = rationalize_page(pdoc, layout, rat_client, model=req.model)
+                    pdoc["rationalization"] = rat
+                    _atomic_write_json(dpath, pdoc)
+                    rationalized_count += 1
+                    if rat.get("summary"):
+                        note_summary = f"Rationalizer: {rat['summary']}"
+                except Exception as exc:
+                    JOBS.log(f"Agent 3 Rationalizer skipped on {pid}: {exc}")
+            flagged_count += 1
+            rstate[pid] = {"status": "flagged", "note": f"QA Gatekeeper: {note_summary}"}
+
+        if req.run_async:
+            with JOBS.lock:
+                JOBS.state["completed"] = idx + 1
+                JOBS.state["current_page"] = pnum
+
+    save_review_state(book_id, rstate)
+    watchdog = audit_book_continuity(book_id, dirs["root"], review_state=rstate)
+    JOBS.log(
+        f"QA Sweep on {book_id}: {len(target_pages)} pages checked | "
+        f"auto_verified={auto_verified_count}, healed={len(healed_pages)} ({total_actions} fixes), "
+        f"flagged={flagged_count}, protected={protected_count}, cleared_infra={len(cleared_infra)}."
+    )
+    return {
+        "ok": True,
+        "book_id": book_id,
+        "pages_checked": len(target_pages),
+        "cleared_infra_flags": len(cleared_infra),
+        "auto_verified": auto_verified_count,
+        "healed_pages_count": len(healed_pages),
+        "total_fixes_applied": total_actions,
+        "healed_pages": healed_pages[:40],
+        "flagged": flagged_count,
+        "human_protected": protected_count,
+        "rationalized": rationalized_count,
+        "watchdog": watchdog,
+    }
+
+
+@app.post("/api/books/{book_id}/qa-sweep")
+def api_qa_sweep(book_id: str, req: Optional[QASweepRequest] = None):
+    req = req or QASweepRequest()
+    if req.run_async:
+        dirs = get_book_dirs(book_id)
+        total = len(list(dirs["decoded"].glob("decoded_p-*.json"))) if dirs["decoded"].exists() else 1
+
+        def worker():
+            JOBS.log(f"Starting Autonomous QA Sweep on {book_id} (allow_vlm={req.allow_vlm}, rationalizer={req.run_rationalizer})...")
+            _execute_qa_sweep(book_id, req)
+
+        started = JOBS.start(worker, mode="qa_sweep", book_id=book_id, total=max(1, total))
+        if not started:
+            raise HTTPException(status_code=409, detail="Another background job is already running.")
+        return {"ok": True, "async": True, "job": JOBS.snapshot()}
+    return _execute_qa_sweep(book_id, req)
 
 
 if __name__ == "__main__":
     AMBIENT.start()
     print("============================================================")
     print("  D&D Book Ingestion Studio -> http://localhost:8765")
+    print("  Manual Reader             -> http://localhost:8765/reader")
+    print("  2D Semantic Graph         -> http://localhost:8765/graph")
+    print("  3D Semantic Graph         -> http://localhost:8765/graph3d")
     print("  Ambient CPU Layout Worker: ENABLED (yields when busy)")
     print("============================================================")
     uvicorn.run(app, host="127.0.0.1", port=8765, log_level="warning")

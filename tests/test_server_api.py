@@ -475,6 +475,83 @@ class TestStudioServerAPI(unittest.TestCase):
                 self.assertTrue(d["stats"]["grid_detected"])
                 self.assertIn("<svg", d["svg"])
 
+    def test_incremental_decode_only_changed_blocks(self):
+        """Regression for p-22 workflow: Decode Changed re-OCRs only new/moved/role-changed blocks."""
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "workspace"
+            lay_dir = ws / "dmg" / "layouts"
+            dec_dir = ws / "dmg" / "pages_decoded"
+            pages_dir = ws / "dmg" / "pages"
+            for d in (lay_dir, dec_dir, pages_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            hi_path = pages_dir / "p-22.png"
+            Image.new("RGB", (800, 1000), (255, 255, 255)).save(hi_path)
+
+            layout = {
+                "page_metadata": {
+                    "page_id": "p-22",
+                    "source_width": 800,
+                    "source_height": 1000,
+                    "highres_width": 800,
+                    "highres_height": 1000,
+                    "work_width": 800,
+                    "work_height": 1000,
+                    "highres_path": str(hi_path),
+                    "body_rotation_deg": 0,
+                    "total_blocks": 3,
+                    "total_reading_blocks": 3,
+                },
+                "blocks": [
+                    {"id": "block_1", "role": "paragraph", "bbox": [10, 10, 300, 100], "reading_order": 1, "orientation_deg": 0, "meta": {"highres_bbox": [10, 10, 300, 100]}},
+                    {"id": "block_2", "role": "paragraph", "bbox": [10, 120, 350, 220], "reading_order": 2, "orientation_deg": 0, "meta": {"highres_bbox": [10, 120, 350, 220]}},
+                    {"id": "block_new", "role": "header", "bbox": [400, 10, 700, 50], "reading_order": 3, "orientation_deg": 0, "meta": {"highres_bbox": [400, 10, 700, 50]}},
+                ],
+            }
+            (lay_dir / "layout_p-22.json").write_text(json.dumps(layout), encoding="utf-8")
+            (dec_dir / "decoded_p-22.json").write_text(
+                json.dumps(
+                    {
+                        "page_id": "p-22",
+                        "pdf_page": 22,
+                        "printed_page": 21,
+                        "running_headers": ["SPELLS"],
+                        "blocks": [
+                            {"id": "p-22:block_1", "role": "paragraph", "reading_order": 1, "bbox": [10, 10, 300, 100], "highres_bbox": [10, 10, 300, 100], "orientation_deg": 0, "content": "Unchanged block 1 text."},
+                            {"id": "p-22:block_2", "role": "paragraph", "reading_order": 2, "bbox": [10, 120, 300, 200], "highres_bbox": [10, 120, 300, 200], "orientation_deg": 0, "content": "Old cropped block 2."},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            decoded_ids: list[str] = []
+
+            class FakeDecoder:
+                def __init__(self, cfg):
+                    self.online = True
+                def decode_block(self, hi_img, blk, hints, assets_dir, pid):
+                    decoded_ids.append(blk["id"])
+                    return {"content": f"FRESH {blk['id']}", "self_corrected": False}
+
+            with patch.object(server, "WORKSPACE_DIR", ws), patch.object(server, "DivideAndConquerDecoder", FakeDecoder):
+                r = self.client.post("/api/books/dmg/page/22/decode", json={"only_changed": True})
+                self.assertEqual(r.status_code, 200)
+                body = r.json()
+                self.assertEqual(body["decoded_count"], 2)
+                self.assertEqual(body["skipped_count"], 1)
+                self.assertEqual(decoded_ids, ["block_2", "block_new"])
+                contents = [b["content"] for b in body["decoded"]["blocks"]]
+                self.assertEqual(contents, ["Unchanged block 1 text.", "FRESH block_2", "FRESH block_new"])
+
+                # Second call with no further edits must skip ALL 3 blocks!
+                decoded_ids.clear()
+                r2 = self.client.post("/api/books/dmg/page/22/decode", json={"only_changed": True})
+                self.assertEqual(r2.json()["decoded_count"], 0)
+                self.assertEqual(r2.json()["skipped_count"], 3)
+                self.assertEqual(decoded_ids, [])
+
 
 if __name__ == "__main__":
     unittest.main()

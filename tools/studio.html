@@ -142,9 +142,20 @@
   /* Block editor cards */
   .blk-card {
     background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
-    padding: 8px 10px; margin-bottom: 10px;
+    padding: 8px 10px; margin-bottom: 8px; transition: border-color 0.12s, background 0.12s, opacity 0.12s;
   }
   .blk-card.sel { border-color: #ec4899; box-shadow: 0 0 0 1px #ec4899; }
+  .blk-card.dragging { opacity: 0.45; }
+  .blk-card.drag-over { border-color: #22d3ee; background: #172554; }
+  .blk-thumb-row {
+    display: flex; gap: 8px; align-items: flex-start; margin-top: 4px;
+  }
+  .blk-thumb {
+    width: 118px; min-width: 118px; max-height: 92px; background: #fff;
+    border: 1px solid #334155; border-radius: 5px; display: flex; align-items: center;
+    justify-content: center; overflow: hidden; padding: 2px; cursor: grab;
+  }
+  .blk-thumb img { max-width: 100%; max-height: 86px; object-fit: contain; pointer-events: none; }
   .blk-card-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 11px; }
   .blk-card textarea {
     width: 100%; min-height: 70px; background: #070b14; color: #f3f4f6;
@@ -216,6 +227,31 @@
   .recreate-alert.err { background: #3b1114; border: 1px solid #dc2626; color: #fecaca; }
   .recreate-alert.ok  { background: #052e16; border: 1px solid #10b981; color: #a7f3d0; }
   .recreate-alert.info { background: #172554; border: 1px solid #3b82f6; color: #bfdbfe; }
+
+  /* Floating canvas hover tooltip & Drag-and-Drop Order View cards */
+  .canvas-hover-tip {
+    position: fixed; pointer-events: none; z-index: 80; display: none;
+    background: rgba(15, 23, 42, 0.96); color: #f8fafc; border: 1px solid #38bdf8;
+    border-radius: 6px; padding: 5px 10px; font-size: 12.5px; font-weight: 600;
+    box-shadow: 0 8px 20px rgba(0,0,0,0.65); white-space: nowrap;
+  }
+  .order-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 10px; margin-top: 10px;
+  }
+  .order-card {
+    background: var(--panel2); border: 2px solid var(--border); border-radius: 8px;
+    padding: 8px; cursor: grab; display: flex; flex-direction: column; gap: 6px;
+    transition: border-color 0.12s, transform 0.12s, opacity 0.12s;
+  }
+  .order-card:hover { border-color: #38bdf8; }
+  .order-card.dragging { opacity: 0.45; cursor: grabbing; }
+  .order-card.drag-over { border-color: #22d3ee; background: #172554; transform: scale(1.02); }
+  .order-thumb-wrap {
+    height: 112px; background: #fff; border: 1px solid #334155; border-radius: 5px;
+    display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 3px;
+  }
+  .order-thumb-wrap img { max-width: 100%; max-height: 100%; object-fit: contain; pointer-events: none; }
 </style>
 </head>
 <body>
@@ -223,6 +259,12 @@
 <header>
   <div class="brand">
     <span>D&amp;D Book Ingestion Studio</span>
+    <span style="display:inline-flex;gap:3px;background:#0b1220;padding:2px;border-radius:7px;border:1px solid #334155;margin-left:4px;">
+      <a href="/" style="font-size:11px;font-weight:700;padding:3px 7px;border-radius:5px;background:#38bdf8;color:#08101d;text-decoration:none;">Studio</a>
+      <a href="/reader" style="font-size:11px;font-weight:600;padding:3px 7px;border-radius:5px;color:#94a3b8;text-decoration:none;" title="Browse composed pageless Markdown manual & AI DM library">Reader</a>
+      <a href="/graph" style="font-size:11px;font-weight:600;padding:3px 7px;border-radius:5px;color:#94a3b8;text-decoration:none;" title="Interactive 2D Force-Tension & Hierarchical Graph Explorer">2D Graph</a>
+      <a href="/graph3d" style="font-size:11px;font-weight:600;padding:3px 7px;border-radius:5px;color:#94a3b8;text-decoration:none;" title="Interactive 3D Force-Tension & 768-d Semantic Cloud Explorer">3D Graph</a>
+    </span>
     <span class="pill" id="ollamaPill"><span class="dot" id="ollamaDot"></span><span id="ollamaLabel">Ollama...</span></span>
     <span class="pill" id="embedPill"><span class="dot" id="embedDot"></span><span id="embedLabel">768-d...</span></span>
     <span class="pill" id="ambientPill" onclick="toggleAmbientLayout()" style="cursor:pointer;" title="Ambient background CPU layout heuristic for unprocessed RAW pages (yields automatically when busy). Click to pause/resume."><span class="dot on" id="ambientDot"></span><span id="ambientLabel">Ambient: Idle</span></span>
@@ -246,6 +288,7 @@
     <button id="btnDecodeRange" class="primary" title="Decode range with Ollama BookCursor">Decode Range</button>
     <button id="btnAutoRun" class="ok" title="Auto-run full book sequentially (resumable)">Auto-Run Book</button>
     <button id="btnStopJob" class="danger" disabled>Stop</button>
+    <button id="btnQaSweep" title="Run Agent 1 Gatekeeper + Agent 2 Auto-Healer + Clear Infra Flags (Shift+Click to include GPU VLM + Rationalizer)">QA Auto-Heal</button>
     <button id="btnRebuild" class="warn" title="Assemble book.md and rebuild 768-d semantic vector index">Rebuild Index</button>
   </div>
 </header>
@@ -273,6 +316,7 @@
       <button class="filter-btn" data-f="decoded">Decoded</button>
       <button class="filter-btn" data-f="flagged">Flagged</button>
       <button class="filter-btn" data-f="verified">Verified</button>
+      <button class="filter-btn" data-f="auto_verified">Auto-OK</button>
       <button class="filter-btn" data-f="rot">90&deg;</button>
       <button class="filter-btn" data-f="tables">Tables</button>
       <button class="filter-btn" data-f="art">Art</button>
@@ -298,15 +342,19 @@
       <label style="font-size:11px;display:flex;align-items:center;gap:4px;">
         <input type="checkbox" id="chkShowBoxes" checked> Boxes
       </label>
+      <label style="font-size:11px;display:flex;align-items:center;gap:4px;" title="Draw numbered reading-order arrows (#1 -> #2 -> #3...) across the page">
+        <input type="checkbox" id="chkShowFlow"> Flow
+      </label>
       <label style="font-size:11px;display:flex;align-items:center;gap:4px;">
         <input type="checkbox" id="chkPreviewRot"> Preview Rotated
       </label>
       <span id="pageTypeBadge" class="tag laid_out">—</span>
-      <span id="canvasModeHint" style="margin-left:auto;font-size:11px;color:var(--muted);">Click box to move/resize &bull; Shift/Ctrl+Click or Multi-Select to merge &bull; Del to delete</span>
+      <span id="canvasModeHint" style="margin-left:auto;font-size:11px;color:var(--muted);">Hover box for order &bull; Drag/resize &bull; Drag thumbnails in Block Editor to reorder</span>
     </div>
     <div class="canvas-wrap">
       <canvas id="pageCanvas"></canvas>
     </div>
+    <div class="canvas-hover-tip" id="canvasHoverTip"></div>
     <div class="block-inspector" id="blockInspector">
       <span style="color:var(--muted);">Click any bounding box on the page to re-tag its role, change order, merge, delete, or re-OCR just that block.</span>
     </div>
@@ -328,7 +376,9 @@
       </div>
       <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
         <span id="polishBadge" class="tag decoded" style="display:none;">POLISHED</span>
-        <button id="btnDecodePage" class="primary" title="Force re-OCR entire current page with Ollama">Decode Page</button>
+        <button id="btnDecodeChanged" class="active-mode" title="Re-OCR ONLY new, undecoded, moved/resized, or role-changed blocks (keeps unchanged blocks & your saved layout)">Decode Changed</button>
+        <button id="btnDecodePage" class="primary" title="Re-OCR ALL blocks on this page using your current saved layout (never resets your layout boxes)">Decode Page</button>
+        <button id="btnRationalizePage" class="warn" title="Ask the Rationalization Agent: 'Does this page layout, reading order, and Markdown make sense?' Proposes confirmable fixes without auto-clobbering.">Rationalize</button>
         <button id="btnPolishPage" title="Fast text-only LLM pass to normalize headings, TOC lists, & table alignment (with safety guards)">Polish MD</button>
         <button id="btnRevertPolish" style="display:none;" title="Revert to raw per-block assembled Markdown">Revert Raw</button>
         <button id="btnQuickVerify" class="ok" title="Mark page as Verified ✓ immediately (Shortcut: V)">&#10003; Verify</button>
@@ -344,11 +394,22 @@
       <button class="tab" data-tab="search">768-d Rule Search</button>
     </div>
 
+    <div id="rationalizeBanner" style="display:none;padding:9px 12px;border-bottom:1px solid var(--border);background:#131b2e;font-size:12px;flex-shrink:0;max-height:240px;overflow-y:auto;"></div>
+
     <div class="tab-body sel" id="tab-rendered">
       <div class="md-view" id="mdRendered"><p style="color:var(--muted);">Click <b>Decode Page</b> to transcribe this page with Ollama.</p></div>
     </div>
 
     <div class="tab-body" id="tab-blocks">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--border);">
+        <span style="font-size:11px;color:var(--muted);">Drag cards to reorder:</span>
+        <button onclick="autoSortLayoutBlocks('two_col')" style="padding:3px 8px;font-size:11px;" title="Sort left column top-to-bottom, then right column">Auto-Sort 2-Col</button>
+        <button onclick="autoSortLayoutBlocks('top_down')" style="padding:3px 8px;font-size:11px;" title="Sort strictly top-to-bottom">Top&rarr;Bottom</button>
+        <label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;color:var(--muted);margin-left:auto;">
+          <input type="checkbox" id="chkBlockThumbs" checked onchange="renderBlockEditor()"> Thumbs
+        </label>
+        <button id="btnSaveLayoutBlocks" class="ok" style="padding:3px 8px;font-size:11px;display:none;" onclick="saveLayoutEdits()">Save Order</button>
+      </div>
       <div id="blockEditorList"></div>
     </div>
 
@@ -574,6 +635,7 @@ let state = {
   pageData: null,        // {layout, decoded, markdown, review}
   pageImg: null,
   selectedIds: new Set(),
+  hoveredId: null,
   drawMode: false,
   multiSelectMode: false,
   dragStart: null,
@@ -616,10 +678,12 @@ async function init() {
     sel.appendChild(opt);
   }
   if (state.books.length > 0) {
-    // Prefer dmg if present
-    const def = state.books.find(b => b.book_id === "dmg") || state.books[0];
+    const qp = new URLSearchParams(location.search);
+    const qBook = qp.get("book");
+    const qPage = parseInt(qp.get("page") || "0", 10);
+    const def = (qBook && state.books.find(b => b.book_id === qBook)) || state.books.find(b => b.book_id === "dmg") || state.books[0];
     sel.value = def.book_id;
-    await selectBook(def.book_id);
+    await selectBook(def.book_id, qPage > 0 ? qPage : null);
   }
   setInterval(refreshStatus, 2500);
 }
@@ -719,10 +783,14 @@ async function toggleAmbientLayout() {
   }
 }
 
-async function selectBook(bookId) {
+async function selectBook(bookId, targetPage = null) {
   state.bookId = bookId;
   await Promise.all([loadBookPages(bookId), loadBookMapAndGlossary(bookId), loadCorpusRefs(bookId, true)]);
-  // Jump to first decoded page if available, otherwise page 1
+  // Jump to requested page, or first decoded page if available, otherwise page 1
+  if (targetPage && targetPage >= 1 && targetPage <= state.pages.length) {
+    await loadPage(targetPage);
+    return;
+  }
   const firstDecoded = state.pages.find(p => p.status === "decoded");
   await loadPage(firstDecoded ? firstDecoded.pdf_page : 1);
 }
@@ -908,6 +976,7 @@ function renderPageList() {
     if (state.filter === "decoded") return p.status === "decoded";
     if (state.filter === "flagged") return p.review_status === "flagged";
     if (state.filter === "verified") return p.review_status === "verified";
+    if (state.filter === "auto_verified") return p.review_status === "auto_verified";
     if (state.filter === "rot") return p.rot_deg === 90;
     if (state.filter === "tables") return p.has_tables;
     if (state.filter === "art") return p.has_art;
@@ -923,6 +992,7 @@ function renderPageList() {
     if (p.has_tables) tags += `<span class="tag tbl">TBL</span>`;
     if (p.has_art) tags += `<span class="tag art">ART</span>`;
     if (p.review_status === "verified") tags += `<span class="tag ver">&#10003;</span>`;
+    if (p.review_status === "auto_verified") tags += `<span class="tag ver" style="background:#0f766e;color:#99f6e4;" title="Auto-verified by QA Gatekeeper">A&#10003;</span>`;
     if (p.review_status === "flagged") tags += `<span class="tag flg">!</span>`;
     row.innerHTML = `<span>${pLabel}</span><span class="badges">${tags}</span>`;
     row.onclick = () => loadPage(p.pdf_page);
@@ -977,6 +1047,7 @@ async function loadPage(pnum) {
     canvas.width = meta.source_width;
     canvas.height = meta.source_height;
     drawCanvas();
+    renderBlockEditor();
   };
   img.src = `/api/books/${state.bookId}/page/${pnum}/image?rotated=${rotPreview}&t=${Date.now()}`;
 
@@ -1032,29 +1103,97 @@ function drawCanvas() {
 
   const blocks = state.pageData.layout.blocks || [];
   let singleSelBlk = null;
+  let hoveredBlk = null;
   for (const b of blocks) {
     const [x1, y1, x2, y2] = b.bbox;
     const col = ROLE_COLORS[b.role] || "#94a3b8";
     const isSel = state.selectedIds.has(b.id);
+    const isHov = state.hoveredId === b.id;
     if (isSel && state.selectedIds.size === 1) singleSelBlk = b;
+    if (isHov) hoveredBlk = b;
 
-    ctx.fillStyle = isSel ? "rgba(236, 72, 153, 0.22)" : col + "22";
+    ctx.fillStyle = isSel ? "rgba(236, 72, 153, 0.24)" : (isHov ? "rgba(34, 211, 238, 0.22)" : col + "1c");
     ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
 
-    ctx.strokeStyle = isSel ? "#ec4899" : col;
-    ctx.lineWidth = isSel ? 3.5 : (b.role === "table" || b.role === "illustration" ? 2.5 : 1.8);
+    ctx.strokeStyle = isSel ? "#ec4899" : (isHov ? "#22d3ee" : col);
+    ctx.lineWidth = isSel ? 3.5 : (isHov ? 3.2 : (b.role === "table" || b.role === "illustration" ? 2.5 : 1.8));
     if (b.role === "noise") ctx.setLineDash([5, 4]); else ctx.setLineDash([]);
     ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
     ctx.setLineDash([]);
 
+    // Larger, high-contrast order pill so #1, #2, #3 are always legible before decoding
     const label = b.reading_order != null ? `#${b.reading_order} ${b.role}` : b.role;
-    ctx.font = "bold 12px Consolas, monospace";
+    ctx.font = isHov || isSel ? "bold 15px Consolas, monospace" : "bold 14px Consolas, monospace";
     const tw = ctx.measureText(label).width;
-    const ly = Math.max(16, y1 + 14);
-    ctx.fillStyle = isSel ? "#ec4899" : col;
-    ctx.fillRect(x1, ly - 13, tw + 8, 16);
+    const pillH = 20;
+    const ly = Math.max(pillH, y1 + pillH);
+    ctx.fillStyle = isSel ? "#ec4899" : (isHov ? "#0891b2" : col);
+    ctx.fillRect(x1, ly - pillH, tw + 10, pillH);
     ctx.fillStyle = "#ffffff";
-    ctx.fillText(label, x1 + 4, ly - 1);
+    ctx.fillText(label, x1 + 5, ly - 5);
+  }
+
+  // Optional Reading-Order Flow Overlay (#1 -> #2 -> #3 arrows + numbered circles)
+  if (document.getElementById("chkShowFlow")?.checked) {
+    const ordered = blocks
+      .filter(b => b.reading_order != null && !["running_header", "page_number", "noise"].includes(b.role))
+      .sort((a, b) => a.reading_order - b.reading_order);
+    const centers = ordered.map(b => ({
+      ord: b.reading_order,
+      x: Math.round((b.bbox[0] + b.bbox[2]) / 2),
+      y: Math.round((b.bbox[1] + b.bbox[3]) / 2),
+      id: b.id,
+    }));
+    ctx.save();
+    for (let i = 0; i < centers.length - 1; i++) {
+      const a = centers[i], b = centers[i + 1];
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.85)";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+      // Arrowhead near target
+      const ang = Math.atan2(b.y - a.y, b.x - a.x);
+      const ax = b.x - Math.cos(ang) * 16;
+      const ay = b.y - Math.sin(ang) * 16;
+      ctx.fillStyle = "#38bdf8";
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(ax - Math.cos(ang - 0.45) * 10, ay - Math.sin(ang - 0.45) * 10);
+      ctx.lineTo(ax - Math.cos(ang + 0.45) * 10, ay - Math.sin(ang + 0.45) * 10);
+      ctx.closePath();
+      ctx.fill();
+    }
+    for (const c of centers) {
+      const isHov = c.id === state.hoveredId;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, isHov ? 16 : 13, 0, Math.PI * 2);
+      ctx.fillStyle = isHov ? "#22d3ee" : "#0f172a";
+      ctx.fill();
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      ctx.fillStyle = isHov ? "#0f172a" : "#ffffff";
+      ctx.font = "bold 13px Consolas, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(String(c.ord), c.x, c.y + 1);
+    }
+    ctx.restore();
+  }
+
+  // Re-draw hovered box badge on top so overlapping boxes never obscure it
+  if (hoveredBlk && !state.drawMode) {
+    const [x1, y1, x2, y2] = hoveredBlk.bbox;
+    const lbl = hoveredBlk.reading_order != null ? `#${hoveredBlk.reading_order} ${hoveredBlk.role}` : hoveredBlk.role;
+    ctx.font = "bold 16px Consolas, monospace";
+    const tw = ctx.measureText(lbl).width;
+    const ly = Math.max(22, y1 + 22);
+    ctx.fillStyle = "#0891b2";
+    ctx.fillRect(x1, ly - 22, tw + 12, 22);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(lbl, x1 + 6, ly - 5);
   }
 
   // Draw 8 draggable resize handles (corners + edge midpoints) on single selected box
@@ -1175,13 +1314,49 @@ canvas.addEventListener("mousemove", (ev) => {
   }
   const hitH = hitTestHandle(pt);
   canvas.style.cursor = hitH ? HANDLE_CURSORS[hitH.handle] : (state.drawMode ? "crosshair" : "default");
+
+  // Hover detection: highlight smallest box under cursor & show crisp floating order tooltip
+  const tip = document.getElementById("canvasHoverTip");
+  if (!state.drawMode && document.getElementById("chkShowBoxes").checked) {
+    const blocks = state.pageData.layout.blocks || [];
+    const hits = blocks
+      .filter(b => pt.x >= b.bbox[0] && pt.x <= b.bbox[2] && pt.y >= b.bbox[1] && pt.y <= b.bbox[3])
+      .sort((a, b) => ((a.bbox[2]-a.bbox[0])*(a.bbox[3]-a.bbox[1])) - ((b.bbox[2]-b.bbox[0])*(b.bbox[3]-b.bbox[1])));
+    const hov = hits[0] || null;
+    const nextId = hov ? hov.id : null;
+    if (nextId !== state.hoveredId) {
+      state.hoveredId = nextId;
+      drawCanvas();
+    }
+    if (hov && tip) {
+      const ordStr = hov.reading_order != null ? `#${hov.reading_order}` : "META";
+      const bw = hov.bbox[2] - hov.bbox[0];
+      const bh = hov.bbox[3] - hov.bbox[1];
+      tip.innerHTML = `<span style="color:#38bdf8;">${ordStr}</span> <span style="color:${ROLE_COLORS[hov.role] || '#e5e7eb'};">${hov.role}</span> <span style="color:#94a3b8;font-weight:400;font-size:11px;">(${hov.id} &bull; ${bw}&times;${bh})</span>`;
+      tip.style.left = `${Math.min(window.innerWidth - 260, ev.clientX + 14)}px`;
+      tip.style.top = `${Math.max(8, ev.clientY - 34)}px`;
+      tip.style.display = "block";
+    } else if (tip) {
+      tip.style.display = "none";
+    }
+  } else if (tip) {
+    tip.style.display = "none";
+  }
+});
+
+canvas.addEventListener("mouseleave", () => {
+  const tip = document.getElementById("canvasHoverTip");
+  if (tip) tip.style.display = "none";
+  if (state.hoveredId !== null) {
+    state.hoveredId = null;
+    drawCanvas();
+  }
 });
 
 window.addEventListener("mouseup", () => {
   if (state.resize) {
     state.resize = null;
-    drawCanvas();
-    renderInspector();
+    syncLayoutViews();
     return;
   }
   if (state.moveDrag) {
@@ -1189,8 +1364,7 @@ window.addEventListener("mouseup", () => {
     state.moveDrag = null;
     canvas.style.cursor = state.drawMode ? "crosshair" : "default";
     if (wasMoved) {
-      drawCanvas();
-      renderInspector();
+      syncLayoutViews();
     }
     return;
   }
@@ -1214,8 +1388,7 @@ window.addEventListener("mouseup", () => {
       state.dirtyLayout = true;
       setDrawMode(false);
     }
-    drawCanvas();
-    renderInspector();
+    syncLayoutViews();
   }
 });
 
@@ -1274,14 +1447,29 @@ function renderInspector() {
   if (!blk) return;
 
   const isVisual = ["illustration", "diagram", "map"].includes(blk.role);
+  const isMeta = META_ROLES.has(blk.role);
   const decMatch = (state.pageData?.decoded?.blocks || []).find(b => b.id.endsWith(`:${blk.id}`));
   const isMap = blk.role === "map" || decMatch?.role === "map" || decMatch?.visual_type === "map";
+  let metaPreviewHtml = "";
+  if (blk.role === "running_header") {
+    const rhList = state.pageData?.decoded?.running_headers || [];
+    const rhBlocks = (state.pageData?.layout?.blocks || []).filter(b => b.role === "running_header").sort((a, b) => a.bbox[0] - b.bbox[0]);
+    const rhIdx = rhBlocks.findIndex(b => b.id === blk.id);
+    const rhTxt = rhList[rhIdx] ?? rhList[0] ?? "";
+    metaPreviewHtml = rhTxt ? `<span style="color:#93c5fd;font-size:11px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(rhTxt)}">"${esc(rhTxt)}"</span>` : "";
+  }
   const opts = ALL_ROLES.map(r => `<option value="${r}" ${r === blk.role ? "selected" : ""}>${r}</option>`).join("");
   el.innerHTML = `
     <span style="font-family:Consolas,monospace;color:#f472b6;font-weight:700;">${blk.id}</span>
+    ${metaPreviewHtml}
     <label>Role: <select id="selBlockRole">${opts}</select></label>
-    <button onclick="shiftBlockOrder(-1)" title="Move earlier in reading order">&uarr; Order</button>
-    <button onclick="shiftBlockOrder(1)" title="Move later in reading order">&darr; Order</button>
+    ${isMeta
+      ? `<button class="ok" onclick="changeBlockRoleInline('${blk.id}','header')" title="Promote to body #1 header">&uarr; Body Header</button>
+         <button onclick="changeBlockRoleInline('${blk.id}','paragraph')" title="Promote to body paragraph">&uarr; Body Para</button>`
+      : `<button onclick="shiftBlockOrder(-1)" title="Move earlier in reading order">&uarr; Order</button>
+         <button onclick="shiftBlockOrder(1)" title="Move later in reading order">&darr; Order</button>
+         <button onclick="changeBlockRoleInline('${blk.id}','running_header')" title="Demote out of body text into Running Header metadata">&darr; RunHdr</button>`
+    }
     <button class="primary" onclick="redecodeSelectedBlock()">Re-Decode Block</button>
     ${isMap ? `<button class="warn" onclick="openMapRedrawModal('${blk.id}')" title="Compare original map scan vs. pure-JSON Map Spec SVG redraw">Test Redraw</button>` : ""}
     ${isVisual ? `<button class="ok" onclick="openRecreateModal('${blk.id}')" title="Test-recreate this artwork with a diffusion model & approve alternates">Test Recreate</button>` : ""}
@@ -1289,17 +1477,40 @@ function renderInspector() {
     ${state.dirtyLayout ? `<button class="ok" onclick="saveLayoutEdits()">Save Layout</button>` : ""}
   `;
   document.getElementById("selBlockRole").onchange = (e) => {
-    blk.role = e.target.value;
-    state.dirtyLayout = true;
-    drawCanvas();
-    renderInspector();
+    changeBlockRoleInline(blk.id, e.target.value);
   };
 }
 
-function shiftBlockOrder(delta) {
-  const selId = Array.from(state.selectedIds)[0];
+const META_ROLES = new Set(["running_header", "page_number", "noise"]);
+
+function normalizeLayoutReadingOrders() {
+  if (!state.pageData?.layout?.blocks) return;
+  const all = state.pageData.layout.blocks;
+  const body = [];
+  for (const b of all) {
+    if (META_ROLES.has(b.role)) {
+      b.reading_order = null;
+    } else {
+      body.push(b);
+    }
+  }
+  body.sort((a, b) => (a.reading_order ?? 9999) - (b.reading_order ?? 9999));
+  body.forEach((b, i) => { b.reading_order = i + 1; });
+}
+
+function syncLayoutViews() {
+  normalizeLayoutReadingOrders();
+  drawCanvas();
+  renderInspector();
+  renderBlockEditor(true);
+}
+
+function shiftBlockOrder(delta, targetShortId = null) {
+  const selId = targetShortId || Array.from(state.selectedIds)[0];
+  if (!selId || !state.pageData?.layout) return;
+  normalizeLayoutReadingOrders();
   const body = state.pageData.layout.blocks
-    .filter(b => !["running_header","page_number","noise"].includes(b.role))
+    .filter(b => !META_ROLES.has(b.role))
     .sort((a, b) => (a.reading_order || 9999) - (b.reading_order || 9999));
   const idx = body.findIndex(b => b.id === selId);
   const tgt = idx + delta;
@@ -1308,8 +1519,53 @@ function shiftBlockOrder(delta) {
   body[idx].reading_order = body[tgt].reading_order;
   body[tgt].reading_order = tmp;
   state.dirtyLayout = true;
-  drawCanvas();
-  renderInspector();
+  syncLayoutViews();
+}
+
+function moveBlockOrder(fromShortId, toShortId) {
+  if (!fromShortId || !toShortId || fromShortId === toShortId || !state.pageData?.layout) return;
+  normalizeLayoutReadingOrders();
+  const body = state.pageData.layout.blocks
+    .filter(b => !META_ROLES.has(b.role))
+    .sort((a, b) => (a.reading_order || 9999) - (b.reading_order || 9999));
+  const fromIdx = body.findIndex(b => b.id === fromShortId);
+  const toIdx = body.findIndex(b => b.id === toShortId);
+  if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+  const [moved] = body.splice(fromIdx, 1);
+  body.splice(toIdx, 0, moved);
+  body.forEach((b, i) => { b.reading_order = i + 1; });
+  state.dirtyLayout = true;
+  syncLayoutViews();
+}
+
+function autoSortLayoutBlocks(mode) {
+  if (!state.pageData?.layout?.blocks) return;
+  const pageW = state.pageData.layout.page_metadata?.source_width || canvas.width || 800;
+  const pageH = state.pageData.layout.page_metadata?.source_height || canvas.height || 1000;
+  const midX = pageW / 2;
+  const body = state.pageData.layout.blocks.filter(b => !META_ROLES.has(b.role));
+  if (mode === "top_down") {
+    body.sort((a, b) => (a.bbox[1] - b.bbox[1]) || (a.bbox[0] - b.bbox[0]));
+  } else {
+    const colOf = (b) => {
+      const w = b.bbox[2] - b.bbox[0];
+      const cx = (b.bbox[0] + b.bbox[2]) / 2;
+      if (w > pageW * 0.62) return b.bbox[1] < (pageH * 0.25) ? 0 : 3;
+      return cx < midX ? 1 : 2;
+    };
+    body.sort((a, b) => (colOf(a) - colOf(b)) || (a.bbox[1] - b.bbox[1]) || (a.bbox[0] - b.bbox[0]));
+  }
+  body.forEach((b, i) => { b.reading_order = i + 1; });
+  state.dirtyLayout = true;
+  syncLayoutViews();
+}
+
+function deleteBlockById(shortId) {
+  if (!state.pageData?.layout?.blocks) return;
+  state.pageData.layout.blocks = state.pageData.layout.blocks.filter(b => b.id !== shortId);
+  state.selectedIds.delete(shortId);
+  state.dirtyLayout = true;
+  syncLayoutViews();
 }
 
 function deleteSelectedBlock() {
@@ -1317,8 +1573,7 @@ function deleteSelectedBlock() {
   state.pageData.layout.blocks = state.pageData.layout.blocks.filter(b => !state.selectedIds.has(b.id));
   state.selectedIds.clear();
   state.dirtyLayout = true;
-  drawCanvas();
-  renderInspector();
+  syncLayoutViews();
 }
 
 function mergeSelectedBlocks(targetRole) {
@@ -1343,8 +1598,7 @@ function mergeSelectedBlocks(targetRole) {
   state.pageData.layout.blocks.push(merged);
   state.selectedIds = new Set([merged.id]);
   state.dirtyLayout = true;
-  drawCanvas();
-  renderInspector();
+  syncLayoutViews();
 }
 
 async function saveLayoutEdits() {
@@ -1378,32 +1632,56 @@ async function saveLayoutEdits() {
   }
 }
 
+function isBlockNeedingReocr(lb, db) {
+  if (!db || !(db.content || "").trim()) return true;
+  if (db.needs_reocr) return true;
+  if (Array.isArray(lb.bbox) && Array.isArray(db.bbox) && lb.bbox.some((v, i) => v !== db.bbox[i])) return true;
+  if (db.role !== lb.role && !(lb.role === "illustration" && ["diagram", "map"].includes(db.role))) return true;
+  if ((db.orientation_deg || 0) !== (lb.orientation_deg || 0)) return true;
+  const c = (db.content || "").trim();
+  if (["illustration", "diagram", "map"].includes(lb.role) && (!db.asset_path || !c.includes("assets/"))) return true;
+  if (["paragraph", "header", "caption", "footnote", "note_or_legend"].includes(lb.role) && c.startsWith("![") && c.includes("assets/")) return true;
+  if (lb.role === "table" && !c.includes("|")) return true;
+  return false;
+}
+
+function updateDecodeChangedButton() {
+  const btn = document.getElementById("btnDecodeChanged");
+  if (!btn || !state.pageData?.layout) return;
+  const body = (state.pageData.layout.blocks || []).filter(b => !META_ROLES.has(b.role));
+  const decByShort = new Map((state.pageData.decoded?.blocks || []).map(b => [b.id.split(":").pop(), b]));
+  const changedCount = body.filter(lb => isBlockNeedingReocr(lb, decByShort.get(lb.id))).length;
+  btn.textContent = changedCount > 0 ? `Decode Changed (${changedCount})` : "Decode Changed";
+  btn.disabled = changedCount === 0 && Boolean(state.pageData.decoded);
+}
+
 function updateQueueBanner() {
   const lbl = document.getElementById("jobLatestLog");
   const decBtn = document.getElementById("btnDecodePage");
   if (state.decodeActive) {
     const a = state.decodeActive;
-    const target = a.blockId ? `p-${a.page}:${a.blockId}` : `full p-${a.page}`;
+    const target = a.blockId ? `p-${a.page}:${a.blockId}` : (a.onlyChanged ? `changed blocks on p-${a.page}` : `full p-${a.page}`);
     const qNote = state.decodeQueue.length > 0 ? ` (+${state.decodeQueue.length} queued)` : "";
     lbl.textContent = `Re-decoding ${target}${qNote} via Ollama...`;
     if (decBtn) decBtn.textContent = `Queue (${state.decodeQueue.length + 1})`;
   } else {
     if (decBtn) decBtn.textContent = "Decode Page";
   }
+  updateDecodeChangedButton();
 }
 
-async function enqueueDecode(blockId = null) {
+async function enqueueDecode(blockId = null, onlyChanged = false) {
   if (!state.bookId || !state.currentPage) return;
   if (state.dirtyLayout) await saveLayoutEdits();
 
-  const item = { bookId: state.bookId, page: state.currentPage, blockId: blockId || null };
-  const keyOf = (x) => `${x.bookId}:${x.page}:${x.blockId || "*"}`;
+  const item = { bookId: state.bookId, page: state.currentPage, blockId: blockId || null, onlyChanged: !!onlyChanged };
+  const keyOf = (x) => `${x.bookId}:${x.page}:${x.blockId || (x.onlyChanged ? "changed" : "*")}`;
   const k = keyOf(item);
 
   // Deduplicate accidental double-clicks (whether currently active or already queued)
   if ((state.decodeActive && keyOf(state.decodeActive) === k) || state.decodeQueue.some(q => keyOf(q) === k)) {
     document.getElementById("jobLatestLog").textContent =
-      `Already queued: ${item.blockId ? `p-${item.page}:${item.blockId}` : `p-${item.page}`} (ignoring duplicate click).`;
+      `Already queued: ${item.blockId ? `p-${item.page}:${item.blockId}` : (item.onlyChanged ? `changed p-${item.page}` : `p-${item.page}`)} (ignoring duplicate click).`;
     return;
   }
 
@@ -1421,7 +1699,9 @@ async function processDecodeQueue() {
     state.decodeActive = item;
     updateQueueBanner();
     try {
-      const payload = item.blockId ? { block_id: item.blockId } : { force: true };
+      const payload = item.blockId
+        ? { block_id: item.blockId }
+        : (item.onlyChanged ? { only_changed: true } : { force: true });
       const res = await api(`/api/books/${item.bookId}/page/${item.page}/decode`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1437,7 +1717,11 @@ async function processDecodeQueue() {
       if (state.bookId === item.bookId) {
         await loadBookPages(state.bookId);
       }
-      const doneLbl = item.blockId ? `p-${item.page}:${item.blockId}` : `p-${item.page}`;
+      const doneLbl = item.blockId
+        ? `p-${item.page}:${item.blockId}`
+        : (item.onlyChanged
+            ? `p-${item.page} (${res.decoded_count ?? "?"} changed decoded, ${res.skipped_count ?? 0} skipped)`
+            : `p-${item.page}`);
       document.getElementById("jobLatestLog").textContent =
         `Done ${doneLbl}` + (state.decodeQueue.length ? ` — ${state.decodeQueue.length} remaining in queue...` : "!");
     } catch (e) {
@@ -1543,7 +1827,7 @@ function simpleMarkdownToHtml(md, bookId) {
     if (ln.startsWith("> ")) { html += `<blockquote>${inlineMd(ln.slice(2))}</blockquote>`; continue; }
     const imgM = ln.match(/^!\[(.*?)\]\(assets\/(.*?)\)$/);
     if (imgM) {
-      html += `<figure><img src="/api/books/${bookId}/assets/${imgM[2]}" alt="${esc(imgM[1])}"><figcaption style="font-size:11px;color:#9ca3af;">${esc(imgM[1])}</figcaption></figure>`;
+      html += `<figure><img src="/api/books/${bookId}/assets/${imgM[2]}?t=${Date.now()}" alt="${esc(imgM[1])}"><figcaption style="font-size:11px;color:#9ca3af;">${esc(imgM[1])}</figcaption></figure>`;
       continue;
     }
     // Preserve visual hierarchy for Markdown nested lists (`- `, `  - `, `    - `) and indented dashes (`— `)
@@ -1575,6 +1859,8 @@ function inlineMd(s) {
     .replace(/\*(.+?)\*/g, "<em>$1</em>");
 }
 
+let _dragBlockId = null;
+
 function renderRightPane() {
   const md = state.pageData?.markdown || "";
   const isPolished = Boolean(state.pageData?.decoded?.polished_markdown);
@@ -1585,50 +1871,372 @@ function renderRightPane() {
 
   document.getElementById("mdRendered").innerHTML = simpleMarkdownToHtml(md, state.bookId);
   document.getElementById("mdRaw").value = md;
+  renderRationalizeBanner();
+  renderBlockEditor(false);
+}
 
-  const list = document.getElementById("blockEditorList");
-  list.innerHTML = "";
-  const decBlocks = state.pageData?.decoded?.blocks || [];
-  if (decBlocks.length === 0) {
-    list.innerHTML = `<p style="color:var(--muted);">Page not decoded yet. Click <b>Decode Page</b> to run Ollama OCR.</p>`;
+function renderRationalizeBanner() {
+  const el = document.getElementById("rationalizeBanner");
+  if (!el) return;
+  const rat = state.pageData?.decoded?.rationalization;
+  if (!rat) {
+    el.style.display = "none";
+    el.innerHTML = "";
+    return;
+  }
+  el.style.display = "block";
+  const fixes = rat.proposed_fixes || [];
+  const issues = rat.issues || [];
+  const confPct = Math.round((rat.confidence || 0.85) * 100);
+
+  if (rat.makes_sense && fixes.length === 0) {
+    el.style.background = "#052e16";
+    el.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <span style="color:#a7f3d0;"><b>&#10003; Rationalizer (${confPct}% conf, ${rat.elapsed_s || "?"}s):</b> ${esc(rat.verdict || "Layout, reading order, and Markdown look coherent.")}</span>
+        <button style="padding:2px 7px;font-size:10.5px;" onclick="dismissRationalization()">Dismiss</button>
+      </div>
+    `;
     return;
   }
 
-  for (const b of decBlocks) {
-    const shortId = b.id.split(":").pop();
-    const card = document.createElement("div");
-    card.className = "blk-card" + (state.selectedIds.has(shortId) ? " sel" : "");
-    card.dataset.shortId = shortId;
-    const col = ROLE_COLORS[b.role] || "#94a3b8";
-    const isVis = ["illustration", "diagram", "map"].includes(b.role);
-    const isMapBlk = b.role === "map" || b.visual_type === "map";
-    const variants = b.asset_variants || [];
-    const activeVid = b.active_asset_id || "original";
-    const varSelectHtml = variants.length > 1
-      ? `<select style="padding:1px 5px;font-size:10px;max-width:130px;" onclick="event.stopPropagation()" onchange="selectAssetVariant('${b.id}', this.value)" title="Select which approved image renders in Markdown">` +
+  el.style.background = "#1e1b2e";
+  const issuesHtml = issues.length
+    ? `<ul style="margin:5px 0 7px 18px;color:#fcd34d;font-size:11.5px;line-height:1.45;">` +
+      issues.map(i => `<li>${esc(i)}</li>`).join("") + `</ul>`
+    : "";
+  const fixesHtml = fixes.length
+    ? `<div style="margin:6px 0;display:flex;flex-direction:column;gap:4px;">` +
+      fixes.map((f, idx) => {
+        const hl = JSON.stringify(f.highlight_ids || []).replace(/"/g, "&quot;");
+        return `
+          <label style="display:flex;align-items:flex-start;gap:7px;padding:5px 7px;background:#0f172a;border:1px solid #334155;border-radius:5px;cursor:pointer;"
+                 onmouseenter="highlightRationalizeIds(${hl})" onmouseleave="highlightRationalizeIds([])">
+            <input type="checkbox" class="rat-fix-chk" value="${idx}" checked style="margin-top:2px;">
+            <span style="flex:1;line-height:1.35;">
+              <span class="tag rot" style="text-transform:uppercase;margin-right:4px;">${esc(f.op)}</span>
+              <b style="color:#f8fafc;">${esc(f.summary || f.op)}</b>
+              ${f.reason ? `<div style="font-size:11px;color:#94a3b8;margin-top:2px;">${esc(f.reason)}</div>` : ""}
+            </span>
+          </label>`;
+      }).join("") + `</div>`
+    : `<div style="color:#cbd5e1;font-size:11.5px;margin:4px 0;">No automated layout patches proposed — inspect the page manually.</div>`;
+
+  el.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">
+      <span style="color:#fbbf24;font-weight:700;">&#9888; Rationalizer (${confPct}% conf, ${rat.elapsed_s || "?"}s) &mdash; Should I apply these fixes?</span>
+      <button style="padding:2px 7px;font-size:10.5px;" onclick="dismissRationalization()">Dismiss</button>
+    </div>
+    <div style="color:#e2e8f0;margin-bottom:4px;">${esc(rat.verdict || "")}</div>
+    ${issuesHtml}
+    ${fixesHtml}
+    ${fixes.length ? `
+      <div style="display:flex;gap:6px;margin-top:7px;flex-wrap:wrap;">
+        <button class="ok" onclick="applySelectedRationalization(true)">&#10003; Apply Selected &amp; Decode Changed</button>
+        <button onclick="applySelectedRationalization(false)">Apply Layout Only</button>
+      </div>` : ""}
+  `;
+}
+
+function highlightRationalizeIds(ids) {
+  state.hoveredId = (Array.isArray(ids) && ids.length > 0) ? ids[0] : null;
+  drawCanvas();
+}
+
+async function runRationalizePage() {
+  if (!state.bookId || !state.currentPage) return;
+  if (state.dirtyLayout) await saveLayoutEdits();
+  const btn = document.getElementById("btnRationalizePage");
+  const targetBook = state.bookId;
+  const targetPage = state.currentPage;
+  btn.disabled = true;
+  btn.textContent = "Auditing...";
+  document.getElementById("jobLatestLog").textContent = `Rationalizing p-${targetPage} (OpenCV coverage + gemma4 audit)...`;
+  try {
+    const res = await api(`/api/books/${targetBook}/page/${targetPage}/rationalize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_flag: true }),
+    });
+    if (state.bookId === targetBook && state.currentPage === targetPage && state.pageData) {
+      state.pageData.decoded = res.decoded;
+      if (res.review) {
+        state.pageData.review = res.review;
+        document.getElementById("reviewStatusSelect").value = res.review.status || "unreviewed";
+      }
+      renderRationalizeBanner();
+    }
+    await loadBookPages(targetBook);
+    const nFix = (res.rationalization?.proposed_fixes || []).length;
+    document.getElementById("jobLatestLog").textContent = res.rationalization?.makes_sense
+      ? `Rationalizer: p-${targetPage} makes sense (${res.rationalization.elapsed_s}s).`
+      : `Rationalizer flagged p-${targetPage} with ${nFix} proposed fix(es) — review and confirm!`;
+  } catch (e) {
+    alert("Rationalize failed: " + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Rationalize";
+  }
+}
+
+async function applySelectedRationalization(andDecodeChanged) {
+  const checked = Array.from(document.querySelectorAll(".rat-fix-chk:checked")).map(i => parseInt(i.value, 10));
+  if (checked.length === 0) {
+    alert("Select at least one proposed fix to apply.");
+    return;
+  }
+  const targetBook = state.bookId;
+  const targetPage = state.currentPage;
+  try {
+    const res = await api(`/api/books/${targetBook}/page/${targetPage}/rationalize/apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fix_indices: checked }),
+    });
+    if (state.bookId === targetBook && state.currentPage === targetPage && state.pageData) {
+      state.pageData.layout = res.layout;
+      state.pageData.decoded = res.decoded;
+      state.pageData.markdown = res.markdown;
+      state.dirtyLayout = false;
+      drawCanvas();
+      renderInspector();
+      renderRightPane();
+    }
+    document.getElementById("jobLatestLog").textContent =
+      `Applied ${res.applied.length} fix(es) on p-${targetPage}: ${res.applied.join("; ")}`;
+    await loadBookPages(targetBook);
+    if (andDecodeChanged && res.needs_decode_count > 0) {
+      await enqueueDecode(null, true);
+    }
+  } catch (e) {
+    alert("Apply fixes failed: " + e.message);
+  }
+}
+
+async function dismissRationalization() {
+  if (!state.bookId || !state.currentPage) return;
+  await api(`/api/books/${state.bookId}/page/${state.currentPage}/rationalize`, { method: "DELETE" });
+  if (state.pageData?.decoded) delete state.pageData.decoded.rationalization;
+  renderRationalizeBanner();
+}
+
+function renderBlockEditor(preserveDrafts = false) {
+  const list = document.getElementById("blockEditorList");
+  if (!list) return;
+
+  // Preserve unsaved textarea edits ONLY during local drag-reorders, NEVER when fresh server OCR arrives!
+  const draftTextById = new Map();
+  if (preserveDrafts) {
+    list.querySelectorAll("textarea[data-id]").forEach(ta => draftTextById.set(ta.dataset.id, ta.value));
+  }
+
+  const saveBtn = document.getElementById("btnSaveLayoutBlocks");
+  if (saveBtn) saveBtn.style.display = state.dirtyLayout ? "inline-block" : "none";
+  updateDecodeChangedButton();
+
+  list.innerHTML = "";
+  const layoutBlocks = state.pageData?.layout?.blocks || [];
+  if (layoutBlocks.length === 0) {
+    list.innerHTML = `<p style="color:var(--muted);">No layout blocks on this page yet. Use <b>+ New Box</b> to draw one.</p>`;
+    return;
+  }
+
+  const decByShort = new Map();
+  for (const db of (state.pageData?.decoded?.blocks || [])) {
+    decByShort.set(db.id.split(":").pop(), db);
+  }
+
+  const showThumbs = !!document.getElementById("chkBlockThumbs")?.checked;
+  const bodyBlocks = layoutBlocks
+    .filter(b => !META_ROLES.has(b.role))
+    .sort((a, b) => (a.reading_order ?? 9999) - (b.reading_order ?? 9999));
+  const metaBlocks = layoutBlocks.filter(b => META_ROLES.has(b.role));
+
+  bodyBlocks.forEach((lb, idx) => {
+    const shortId = lb.id;
+    const db = decByShort.get(shortId) || null;
+    const effRole = lb.role;
+    const col = ROLE_COLORS[effRole] || "#94a3b8";
+    const isVis = ["illustration", "diagram", "map"].includes(effRole);
+    const isMapBlk = effRole === "map" || db?.role === "map" || db?.visual_type === "map";
+    const variants = db?.asset_variants || [];
+    const activeVid = db?.active_asset_id || "original";
+    const varSelectHtml = (db && variants.length > 1)
+      ? `<select style="padding:1px 5px;font-size:10px;max-width:120px;" onclick="event.stopPropagation()" onchange="selectAssetVariant('${db.id}', this.value)" title="Select which approved image renders in Markdown">` +
         variants.map(v => `<option value="${esc(v.id)}" ${v.id === activeVid ? "selected" : ""}>${esc(v.label)}</option>`).join("") +
         `</select>`
       : "";
+
+    const roleOpts = ALL_ROLES.map(r => `<option value="${r}" ${r === effRole ? "selected" : ""}>${r}</option>`).join("");
+    const thumbUrl = showThumbs ? cropBlockThumbnailUrl(lb.bbox) : "";
+
+    const card = document.createElement("div");
+    card.className = "blk-card" + (state.selectedIds.has(shortId) ? " sel" : "");
+    card.dataset.shortId = shortId;
+    card.draggable = true;
+
+    const fullDecId = db ? db.id : `p-${state.currentPage}:${shortId}`;
+    const textVal = db ? (draftTextById.has(fullDecId) ? draftTextById.get(fullDecId) : (db.content || "")) : "";
+    const bodyHtml = db
+      ? `<textarea data-id="${esc(fullDecId)}" onclick="event.stopPropagation()">${esc(textVal)}</textarea>`
+      : `<div style="flex:1;min-height:42px;display:flex;align-items:center;padding:6px 8px;background:#070b14;border:1px dashed #1f2937;border-radius:5px;color:var(--muted);font-size:11px;">Not decoded yet &mdash; drag card to reorder, adjust role, or click <b>Decode</b>.</div>`;
+
+    const pageH = state.pageData?.layout?.page_metadata?.source_height || canvas.height || 1000;
+    const nearTop = idx <= 1 || (lb.bbox && lb.bbox[1] < pageH * 0.16);
     card.innerHTML = `
-      <div class="blk-card-head">
-        <span><b style="color:${col}">#${b.reading_order} [${b.role}]</b> <span style="color:var(--muted);font-family:Consolas,monospace;">${shortId}</span>${b.stitched_from ? ' <span class="tag laid_out">STITCHED</span>' : ""}${b.human_edited ? ' <span class="tag ver">EDITED</span>' : ""}</span>
-        <span style="display:flex;gap:4px;align-items:center;">
+      <div class="blk-card-head" style="flex-wrap:wrap;">
+        <span style="display:inline-flex;align-items:center;gap:5px;">
+          <span style="background:${col};color:#fff;font-family:Consolas,monospace;font-weight:800;font-size:12px;padding:1px 6px;border-radius:4px;">#${lb.reading_order ?? (idx + 1)}</span>
+          <span style="color:var(--muted);cursor:grab;" title="Drag card to reorder">&#8942;&#8942;</span>
+          <select style="padding:1px 5px;font-size:10.5px;" onclick="event.stopPropagation()" onchange="changeBlockRoleInline('${shortId}', this.value)">${roleOpts}</select>
+          <span style="color:var(--muted);font-family:Consolas,monospace;font-size:10px;">${shortId}</span>
+          ${db?.stitched_from ? '<span class="tag laid_out">STITCHED</span>' : ""}
+          ${db?.human_edited ? '<span class="tag ver">EDITED</span>' : ""}
+          ${db && isBlockNeedingReocr(lb, db) ? '<span class="tag rot">CHANGED</span>' : ""}
+          ${!db ? '<span class="tag raw">UNDECODED</span>' : ""}
+        </span>
+        <span style="display:flex;gap:3px;align-items:center;flex-wrap:wrap;">
           ${varSelectHtml}
-          ${isMapBlk ? `<button class="warn" style="padding:2px 6px;font-size:10px;" onclick="event.stopPropagation();openMapRedrawModal('${shortId}')">Test Redraw</button>` : ""}
-          ${isVis ? `<button class="ok" style="padding:2px 6px;font-size:10px;" onclick="event.stopPropagation();openRecreateModal('${shortId}')">Recreate</button>` : ""}
-          <button style="padding:2px 6px;font-size:10px;" onclick="event.stopPropagation();selectAndRedecode('${shortId}')">Re-OCR</button>
+          ${nearTop ? `<button style="padding:1px 5px;font-size:10px;" onclick="event.stopPropagation();changeBlockRoleInline('${shortId}','running_header')" title="Demote to Running Header (removes from body text)">&darr; RunHdr</button>` : ""}
+          <button style="padding:1px 5px;font-size:10px;" onclick="event.stopPropagation();shiftBlockOrder(-1,'${shortId}')" ${idx === 0 ? "disabled" : ""} title="Move earlier">&uarr;</button>
+          <button style="padding:1px 5px;font-size:10px;" onclick="event.stopPropagation();shiftBlockOrder(1,'${shortId}')" ${idx === bodyBlocks.length - 1 ? "disabled" : ""} title="Move later">&darr;</button>
+          ${(db && isMapBlk) ? `<button class="warn" style="padding:2px 6px;font-size:10px;" onclick="event.stopPropagation();openMapRedrawModal('${shortId}')">Test Redraw</button>` : ""}
+          ${(db && isVis) ? `<button class="ok" style="padding:2px 6px;font-size:10px;" onclick="event.stopPropagation();openRecreateModal('${shortId}')">Recreate</button>` : ""}
+          <button class="${db ? '' : 'primary'}" style="padding:2px 6px;font-size:10px;" onclick="event.stopPropagation();selectAndRedecode('${shortId}')">${db ? "Re-OCR" : "Decode"}</button>
+          <button class="danger" style="padding:1px 5px;font-size:10px;" onclick="event.stopPropagation();deleteBlockById('${shortId}')" title="Delete block">&times;</button>
         </span>
       </div>
-      <textarea data-id="${b.id}">${b.content || ""}</textarea>
+      <div class="blk-thumb-row">
+        ${showThumbs ? `<div class="blk-thumb" title="Drag to reorder">${thumbUrl ? `<img src="${thumbUrl}" alt="#${idx + 1}">` : `<span style="color:#64748b;font-size:10px;">Loading...</span>`}</div>` : ""}
+        <div style="flex:1;min-width:0;">${bodyHtml}</div>
+      </div>
     `;
+
     card.onclick = () => {
       state.selectedIds = new Set([shortId]);
       drawCanvas();
       renderInspector();
       highlightBlockCard();
     };
+    card.addEventListener("mouseenter", () => {
+      if (state.hoveredId !== shortId) { state.hoveredId = shortId; drawCanvas(); }
+    });
+    card.addEventListener("mouseleave", () => {
+      if (state.hoveredId === shortId) { state.hoveredId = null; drawCanvas(); }
+    });
+
+    // Drag-and-Drop reordering directly inside Block Editor!
+    card.addEventListener("dragstart", (e) => {
+      if (e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT") { e.preventDefault(); return; }
+      _dragBlockId = shortId;
+      card.classList.add("dragging");
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", shortId);
+    });
+    card.addEventListener("dragend", () => {
+      _dragBlockId = null;
+      list.querySelectorAll(".blk-card").forEach(c => c.classList.remove("dragging", "drag-over"));
+    });
+    card.addEventListener("dragover", (e) => {
+      if (!_dragBlockId || _dragBlockId === shortId) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      card.classList.add("drag-over");
+    });
+    card.addEventListener("dragleave", () => card.classList.remove("drag-over"));
+    card.addEventListener("drop", (e) => {
+      e.preventDefault();
+      card.classList.remove("drag-over");
+      const srcId = _dragBlockId || e.dataTransfer.getData("text/plain");
+      if (srcId && srcId !== shortId) {
+        moveBlockOrder(srcId, shortId);
+      }
+    });
+
     list.appendChild(card);
+  });
+
+  // Rich inspection & 1-click promote cards for Running Headers, Page Numbers, and Noise
+  if (metaBlocks.length > 0) {
+    const metaWrap = document.createElement("div");
+    metaWrap.style.cssText = "margin-top:12px;padding-top:10px;border-top:1px solid var(--border);";
+    metaWrap.innerHTML = `<div class="pane-title" style="margin-bottom:6px;">Running Headers &amp; Page Metadata (${metaBlocks.length}) &mdash; Promote to Body if Misclassified</div>`;
+    const rhTexts = state.pageData?.decoded?.running_headers || [];
+    const rhSorted = metaBlocks.filter(m => m.role === "running_header").sort((a, b) => a.bbox[0] - b.bbox[0]);
+    const sortedMetas = [...metaBlocks].sort((a, b) => (a.role === "running_header" ? 0 : 1) - (b.role === "running_header" ? 0 : 1) || (a.bbox[1] - b.bbox[1]) || (a.bbox[0] - b.bbox[0]));
+
+    for (const mb of sortedMetas) {
+      const mCol = ROLE_COLORS[mb.role] || "#64748b";
+      const rOpts = ALL_ROLES.map(r => `<option value="${r}" ${r === mb.role ? "selected" : ""}>${r}</option>`).join("");
+      const mThumb = showThumbs ? cropBlockThumbnailUrl(mb.bbox) : "";
+      let decodedInfo = `<span style="color:var(--muted);">Excluded from body text</span>`;
+      if (mb.role === "running_header") {
+        const rhIdx = rhSorted.findIndex(x => x.id === mb.id);
+        const txt = rhTexts[rhIdx] ?? rhTexts[0] ?? "";
+        decodedInfo = txt
+          ? `<span style="color:#93c5fd;font-weight:600;">Decoded header: "${esc(txt)}"</span>`
+          : `<span style="color:var(--muted);">Running header (not decoded yet)</span>`;
+      } else if (mb.role === "page_number") {
+        const pp = state.pageData?.decoded?.printed_page;
+        decodedInfo = pp != null
+          ? `<span style="color:#93c5fd;">Decoded printed page: <b>p. ${pp}</b></span>`
+          : `<span style="color:var(--muted);">Page number (not decoded yet)</span>`;
+      }
+
+      const row = document.createElement("div");
+      row.className = "blk-card" + (state.selectedIds.has(mb.id) ? " sel" : "");
+      row.dataset.shortId = mb.id;
+      row.style.cssText = "background:#0d1323;border-color:#1e293b;padding:7px 9px;margin-bottom:6px;";
+      row.innerHTML = `
+        <div class="blk-card-head" style="flex-wrap:wrap;margin-bottom:4px;">
+          <span style="display:inline-flex;align-items:center;gap:5px;">
+            <span style="background:${mCol};color:#fff;font-family:Consolas,monospace;font-weight:700;font-size:10px;padding:1px 6px;border-radius:4px;">${mb.role}</span>
+            <span style="font-family:Consolas,monospace;color:var(--muted);font-size:10.5px;">${mb.id}</span>
+          </span>
+          <span style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
+            <button class="ok" style="padding:1px 6px;font-size:10px;" onclick="event.stopPropagation();changeBlockRoleInline('${mb.id}','header')" title="Promote into body text as a #1 Section Header">&uarr; Body Header</button>
+            <button style="padding:1px 6px;font-size:10px;" onclick="event.stopPropagation();changeBlockRoleInline('${mb.id}','paragraph')" title="Promote into body text as a Paragraph">&uarr; Body Para</button>
+            <select style="padding:1px 5px;font-size:10px;" onclick="event.stopPropagation()" onchange="changeBlockRoleInline('${mb.id}', this.value)">${rOpts}</select>
+            <button class="danger" style="padding:1px 5px;font-size:10px;" onclick="event.stopPropagation();deleteBlockById('${mb.id}')">&times;</button>
+          </span>
+        </div>
+        <div class="blk-thumb-row">
+          ${showThumbs ? `<div class="blk-thumb" style="width:118px;max-height:54px;">${mThumb ? `<img src="${mThumb}" style="max-height:48px;" alt="${mb.id}">` : `<span style="color:#64748b;font-size:10px;">...</span>`}</div>` : ""}
+          <div style="flex:1;font-size:11.5px;padding:3px 4px;line-height:1.4;">${decodedInfo}</div>
+        </div>
+      `;
+      row.onclick = () => {
+        state.selectedIds = new Set([mb.id]);
+        drawCanvas();
+        renderInspector();
+        highlightBlockCard();
+      };
+      row.addEventListener("mouseenter", () => { state.hoveredId = mb.id; drawCanvas(); });
+      row.addEventListener("mouseleave", () => { if (state.hoveredId === mb.id) { state.hoveredId = null; drawCanvas(); } });
+      metaWrap.appendChild(row);
+    }
+    list.appendChild(metaWrap);
   }
+}
+
+function changeBlockRoleInline(shortId, newRole) {
+  const blk = (state.pageData?.layout?.blocks || []).find(b => b.id === shortId);
+  if (!blk) return;
+  const wasMeta = META_ROLES.has(blk.role);
+  blk.role = newRole;
+  if (wasMeta && !META_ROLES.has(newRole)) {
+    const pageH = state.pageData?.layout?.page_metadata?.source_height || canvas.height || 1000;
+    if (blk.bbox && blk.bbox[1] < pageH * 0.25) {
+      // Top-of-page running header promoted to body -> place at #1 (top of reading order), not bottom!
+      blk.reading_order = 0;
+    } else {
+      const maxOrd = Math.max(0, ...state.pageData.layout.blocks.map(b => b.reading_order || 0));
+      blk.reading_order = maxOrd + 1;
+    }
+    state.selectedIds = new Set([shortId]);
+  }
+  state.dirtyLayout = true;
+  syncLayoutViews();
 }
 
 function highlightBlockCard() {
@@ -1666,7 +2274,39 @@ document.getElementById("btnPreRead").onclick = async () => {
   document.getElementById("logDrawer").classList.add("open");
   await refreshStatus();
 };
+document.getElementById("btnQaSweep").onclick = async (ev) => {
+  if (!state.bookId) return;
+  const gpuMode = !!ev.shiftKey;
+  const btn = document.getElementById("btnQaSweep");
+  const orig = btn.textContent;
+  btn.textContent = gpuMode ? "QA GPU..." : "QA Healing...";
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/books/${state.bookId}/qa-sweep`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        clear_infra_flags: true,
+        allow_vlm: gpuMode,
+        run_rationalizer: gpuMode,
+        run_async: gpuMode,
+      }),
+    });
+    document.getElementById("logDrawer").classList.add("open");
+    await refreshStatus();
+    if (!res.async) {
+      await loadBookPages(state.bookId);
+      await loadPage(state.currentPage);
+    }
+  } catch (e) {
+    alert("QA Sweep failed: " + e.message);
+  } finally {
+    btn.textContent = orig;
+    btn.disabled = false;
+  }
+};
 document.getElementById("chkShowBoxes").onchange = drawCanvas;
+document.getElementById("chkShowFlow").onchange = drawCanvas;
 document.getElementById("chkPreviewRot").onchange = () => loadPage(state.currentPage);
 document.getElementById("btnPrevPage").onclick = () => { if (state.currentPage > 1) loadPage(state.currentPage - 1); };
 document.getElementById("btnNextPage").onclick = () => { if (state.currentPage < state.pages.length) loadPage(state.currentPage + 1); };
@@ -1680,6 +2320,8 @@ document.addEventListener("keydown", (e) => {
     deleteSelectedBlock();
   }
   if (e.key === "Escape") {
+    closeMapRedrawModal();
+    closeRecreateModal();
     if (state.drawMode) setDrawMode(false);
     else { state.selectedIds.clear(); drawCanvas(); renderInspector(); }
   }
@@ -1742,7 +2384,9 @@ document.getElementById("btnRerunLayout").onclick = async () => {
 document.getElementById("reviewStatusSelect").onchange = (e) => setReviewStatusQuick(e.target.value);
 document.getElementById("btnQuickVerify").onclick = () => setReviewStatusQuick("verified");
 
-document.getElementById("btnDecodePage").onclick = () => enqueueDecode(null);
+document.getElementById("btnDecodeChanged").onclick = () => enqueueDecode(null, true);
+document.getElementById("btnDecodePage").onclick = () => enqueueDecode(null, false);
+document.getElementById("btnRationalizePage").onclick = runRationalizePage;
 
 document.getElementById("btnPolishPage").onclick = async () => {
   if (!state.bookId || !state.currentPage) return;
@@ -2293,6 +2937,32 @@ async function refreshMapRedrawSvg() {
   } catch (e) {
     document.getElementById("mapRedrawSvgBox").innerHTML = `<div class="recreate-alert err">${esc(e.message)}</div>`;
   }
+}
+
+// ============================================================
+// Client-Side Block Crop Thumbnail Helper (0ms, zero network)
+// ============================================================
+function cropBlockThumbnailUrl(bbox) {
+  if (!state.pageImg || !bbox || bbox.length < 4) return "";
+  const meta = state.pageData?.layout?.page_metadata;
+  const srcW = meta?.source_width || canvas.width || 1;
+  const srcH = meta?.source_height || canvas.height || 1;
+  const sx = state.pageImg.naturalWidth / srcW;
+  const sy = state.pageImg.naturalHeight / srcH;
+  const x = Math.max(0, Math.round(bbox[0] * sx));
+  const y = Math.max(0, Math.round(bbox[1] * sy));
+  const w = Math.max(4, Math.min(state.pageImg.naturalWidth - x, Math.round((bbox[2] - bbox[0]) * sx)));
+  const h = Math.max(4, Math.min(state.pageImg.naturalHeight - y, Math.round((bbox[3] - bbox[1]) * sy)));
+  const maxDim = 220;
+  const sc = Math.min(1, maxDim / Math.max(w, h));
+  const oc = document.createElement("canvas");
+  oc.width = Math.max(1, Math.round(w * sc));
+  oc.height = Math.max(1, Math.round(h * sc));
+  const octx = oc.getContext("2d");
+  octx.fillStyle = "#ffffff";
+  octx.fillRect(0, 0, oc.width, oc.height);
+  octx.drawImage(state.pageImg, x, y, w, h, 0, 0, oc.width, oc.height);
+  try { return oc.toDataURL("image/jpeg", 0.82); } catch (_) { return ""; }
 }
 
 init();

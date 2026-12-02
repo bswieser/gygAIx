@@ -10,6 +10,7 @@ dmg/
 
 # Per-book ingestion workspaces (decoded text, cropped art/maps, book_map, caches)
 workspace/
+packages/
 
 # Generated SQLite + 768-d vector + NetworkX knowledge bases
 knowledge/
