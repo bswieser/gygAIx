@@ -519,13 +519,14 @@ class ContentSaveRequest(BaseModel):
 
 class JobStartRequest(BaseModel):
     book_id: str
-    mode: str = "decode_range"  # layout_only | decode_range | autorun
+    mode: str = "decode_range"  # layout_only | refresh_unedited_layouts | visual_audit | decode_range | autorun
     pages: Optional[str] = None
     chapter: Optional[str] = None
     start_page: int = 1
     end_page: Optional[int] = None
     force: bool = False
     auto_polish: bool = False
+    pre_ocr_visual_diff: bool = False
     ollama_url: str = DEFAULT_VLM_URL
     embed_url: str = DEFAULT_EMBED_URL
 
@@ -1698,19 +1699,21 @@ def api_revert_polish(book_id: str, pnum: int):
 @app.post("/api/books/{book_id}/page/{pnum}/rationalize")
 def api_rationalize_page(book_id: str, pnum: int, req: RationalizeRequest):
     """
-    Runs the Rationalization Agent (OpenCV uncovered-ink audit + fast gemma4 coherence audit)
-    to ask 'does this page make sense?' and propose deterministic, human-confirmable fixes.
+    Runs the Side-by-Side Visual Diff Rationalization Agent (clean original vs. scaled layout overlay +
+    OpenCV uncovered-ink audit + gemma4 audit) to ask 'does this page make sense?' and propose
+    human-confirmable fixes. Works BOTH post-OCR AND pre-OCR (layout-only pages)!
     """
     AMBIENT.note_activity(book_id)
     dirs = get_book_dirs(book_id)
     pid = f"p-{pnum}"
+    lpath = dirs["layouts"] / f"layout_{pid}.json"
     layout = ensure_page_layout(book_id, pnum, force=False)
     dpath = dirs["decoded"] / f"decoded_{pid}.json"
-    if not dpath.exists():
-        raise HTTPException(status_code=400, detail="Decode this page first before running Rationalize.")
 
-    with get_page_lock(book_id, pnum):
-        snap_doc = json.loads(dpath.read_text(encoding="utf-8"))
+    snap_doc = None
+    if dpath.exists():
+        with get_page_lock(book_id, pnum):
+            snap_doc = json.loads(dpath.read_text(encoding="utf-8"))
 
     cli = OllamaClient(req.ollama_url, timeout_s=120)
     if not cli.is_reachable():
@@ -1722,7 +1725,8 @@ def api_rationalize_page(book_id: str, pnum: int, req: RationalizeRequest):
     try:
         if work_path.exists():
             work_img = Image.open(work_path).convert("RGB")
-        JOBS.log(f"Rationalizing {pid} via {model} (OpenCV coverage + coherence audit)...")
+        mode_lbl = "pre-OCR layout diff" if snap_doc is None else "visual diff + coherence audit"
+        JOBS.log(f"Rationalizing {pid} via {model} ({mode_lbl})...")
         with _VLM_DECODE_LOCK:
             report = rationalize_page(
                 layout,
@@ -1737,17 +1741,23 @@ def api_rationalize_page(book_id: str, pnum: int, req: RationalizeRequest):
         if work_img is not None:
             work_img.close()
 
+    page_doc = None
     with get_page_lock(book_id, pnum):
-        page_doc = json.loads(dpath.read_text(encoding="utf-8"))
-        page_doc["rationalization"] = report
-        _atomic_write_json(dpath, page_doc)
+        if dpath.exists():
+            page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+            page_doc["rationalization"] = report
+            _atomic_write_json(dpath, page_doc)
+        else:
+            layout = ensure_page_layout(book_id, pnum, force=False)
+            layout["visual_audit"] = report
+            _atomic_write_json(lpath, layout)
 
     # Auto-flag unreviewed pages as `Needs Fix` when real issues are detected (never un-verifies human-verified pages)
     rstate = load_review_state(book_id)
     cur_rev = rstate.get(pid, {"status": "unreviewed", "note": ""})
     if req.auto_flag and not report.get("makes_sense") and cur_rev.get("status", "unreviewed") != "verified":
         cur_rev["status"] = "flagged"
-        cur_rev["note"] = f"Rationalizer: {report.get('verdict', 'Issues detected')}"
+        cur_rev["note"] = f"Visual Diff: {report.get('verdict', 'Issues detected')}"
         rstate[pid] = cur_rev
         save_review_state(book_id, rstate)
 
@@ -1755,26 +1765,26 @@ def api_rationalize_page(book_id: str, pnum: int, req: RationalizeRequest):
         f"Rationalized {pid} ({report['elapsed_s']}s): makes_sense={report['makes_sense']}, "
         f"proposals={len(report.get('proposed_fixes') or [])}."
     )
-    return {"ok": True, "rationalization": report, "decoded": page_doc, "review": cur_rev}
+    return {"ok": True, "rationalization": report, "layout": layout, "decoded": page_doc, "review": cur_rev}
 
 
 @app.post("/api/books/{book_id}/page/{pnum}/rationalize/apply")
 def api_apply_rationalization(book_id: str, pnum: int, req: RationalizeApplyRequest):
     """
     Applies ONLY user-approved rationalization fixes deterministically to `layout_p-*.json`
-    and syncs `decoded_p-*.json` (`needs_reocr=True` on touched/new blocks), ready for `Decode Changed`.
+    (works both pre-OCR on layout-only pages AND post-OCR, syncing `decoded_p-*.json`).
     """
     AMBIENT.note_activity(book_id)
     dirs = get_book_dirs(book_id)
     pid = f"p-{pnum}"
+    lpath = dirs["layouts"] / f"layout_{pid}.json"
     dpath = dirs["decoded"] / f"decoded_{pid}.json"
-    if not dpath.exists():
-        raise HTTPException(status_code=404, detail="Page has not been decoded yet")
 
     with get_page_lock(book_id, pnum):
         layout = ensure_page_layout(book_id, pnum, force=False)
-        page_doc = json.loads(dpath.read_text(encoding="utf-8"))
-        all_props = list((page_doc.get("rationalization") or {}).get("proposed_fixes") or [])
+        page_doc = json.loads(dpath.read_text(encoding="utf-8")) if dpath.exists() else None
+        rat_src = (page_doc.get("rationalization") if page_doc else None) or layout.get("visual_audit") or {}
+        all_props = list(rat_src.get("proposed_fixes") or [])
 
         if req.fixes is not None:
             chosen = list(req.fixes)
@@ -1799,29 +1809,36 @@ def api_apply_rationalization(book_id: str, pnum: int, req: RationalizeApplyRequ
             pnum,
             LayoutSaveRequest(
                 blocks=updated_blocks,
-                printed_page=page_doc.get("printed_page"),
+                printed_page=(page_doc.get("printed_page") if page_doc else None),
             ),
             record_telemetry=False,
         )
+        # Clear any pre-OCR visual_audit on layout after applying
+        lay_now = save_res["layout"]
+        if lay_now.pop("visual_audit", None) is not None:
+            _atomic_write_json(lpath, lay_now)
 
-        dec_now = json.loads(dpath.read_text(encoding="utf-8"))
-        force_set = set(force_reocr_ids)
-        for b in dec_now.get("blocks", []):
-            if b["id"].split(":")[-1] in force_set:
-                b["needs_reocr"] = True
-        dec_now["layout_dirty"] = any(b.get("needs_reocr") for b in dec_now.get("blocks", []))
-        dec_now.pop("rationalization", None)
-        dec_now["last_rationalization_applied"] = {"applied": applied_log, "timestamp": int(time.time())}
-        _atomic_write_json(dpath, dec_now)
+        dec_now = None
+        needs_decode_cnt = len(updated_blocks)
+        if dpath.exists():
+            dec_now = json.loads(dpath.read_text(encoding="utf-8"))
+            force_set = set(force_reocr_ids)
+            for b in dec_now.get("blocks", []):
+                if b["id"].split(":")[-1] in force_set:
+                    b["needs_reocr"] = True
+            dec_now["layout_dirty"] = any(b.get("needs_reocr") for b in dec_now.get("blocks", []))
+            dec_now.pop("rationalization", None)
+            dec_now["last_rationalization_applied"] = {"applied": applied_log, "timestamp": int(time.time())}
+            _atomic_write_json(dpath, dec_now)
+            needs_decode_cnt = sum(1 for b in dec_now.get("blocks", []) if b.get("needs_reocr") or not (b.get("content") or "").strip())
 
-    needs_decode_cnt = sum(1 for b in dec_now.get("blocks", []) if b.get("needs_reocr") or not (b.get("content") or "").strip())
     JOBS.log(f"Applied {len(applied_log)} rationalization fix(es) on {pid} ({needs_decode_cnt} block(s) ready for Decode Changed).")
     return {
         "ok": True,
         "applied": applied_log,
-        "layout": save_res["layout"],
+        "layout": lay_now,
         "decoded": dec_now,
-        "markdown": render_page_markdown(dec_now),
+        "markdown": render_page_markdown(dec_now) if dec_now else "",
         "needs_decode_count": needs_decode_cnt,
     }
 
@@ -1830,13 +1847,18 @@ def api_apply_rationalization(book_id: str, pnum: int, req: RationalizeApplyRequ
 def api_dismiss_rationalization(book_id: str, pnum: int):
     dirs = get_book_dirs(book_id)
     pid = f"p-{pnum}"
+    lpath = dirs["layouts"] / f"layout_{pid}.json"
     dpath = dirs["decoded"] / f"decoded_{pid}.json"
-    if not dpath.exists():
-        return {"ok": True}
+    page_doc = None
     with get_page_lock(book_id, pnum):
-        page_doc = json.loads(dpath.read_text(encoding="utf-8"))
-        page_doc.pop("rationalization", None)
-        _atomic_write_json(dpath, page_doc)
+        if lpath.exists():
+            lay = json.loads(lpath.read_text(encoding="utf-8"))
+            if lay.pop("visual_audit", None) is not None:
+                _atomic_write_json(lpath, lay)
+        if dpath.exists():
+            page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+            page_doc.pop("rationalization", None)
+            _atomic_write_json(dpath, page_doc)
     return {"ok": True, "decoded": page_doc}
 
 
@@ -2039,12 +2061,27 @@ def api_start_job(req: JobStartRequest):
 
         decoder = None
         cursor = None
-        if req.mode not in ("layout_only", "refresh_unedited_layouts"):
+        audit_cli = None
+        audit_model = "gemma4:latest"
+        active_ifttt = load_ifttt_rules(IFTTT_RULES_PATH)
+        if req.mode == "visual_audit":
+            audit_cli = OllamaClient(req.ollama_url, timeout_s=120)
+            if not audit_cli.is_reachable():
+                raise RuntimeError(f"Ollama VLM server not reachable at {req.ollama_url}")
+            audit_model = audit_cli.resolve_model("gemma4:latest", ["gemma4:latest", "qwen2.5-coder:latest"])
+            JOBS.log(f"Connected Visual Diff Auditor on {req.ollama_url} ({audit_model}, think=False)")
+        elif req.mode not in ("layout_only", "refresh_unedited_layouts"):
             decoder = DivideAndConquerDecoder(DecoderConfig(ollama_url=req.ollama_url, enable_thinking=False))
             if not decoder.online:
                 raise RuntimeError(f"Ollama VLM server not reachable at {req.ollama_url}")
             cursor = BookCursor(book_id=req.book_id, output_dir=dirs["root"], decoder=decoder)
-            JOBS.log(f"Connected VLM {req.ollama_url} ({decoder.ocr_model} / {decoder.vision_model}, think=False)")
+            if req.pre_ocr_visual_diff:
+                audit_cli = decoder.client
+                audit_model = decoder.vision_model
+            JOBS.log(
+                f"Connected VLM {req.ollama_url} ({decoder.ocr_model} / {decoder.vision_model}, "
+                f"think=False, pre_ocr_diff={req.pre_ocr_visual_diff})"
+            )
 
         error_count = 0
         def _is_infra_error(exc: Exception) -> bool:
@@ -2091,6 +2128,52 @@ def api_start_job(req: JobStartRequest):
                                 _atomic_write_json(dpath, existing)
                         pm = layout["page_metadata"]
                         JOBS.log(f"Refreshed unedited {pid}: {pm['page_type']} (blocks={pm['total_reading_blocks']})")
+                elif req.mode == "visual_audit":
+                    is_prot, prot_reason = _is_page_human_protected(req.book_id, pnum)
+                    if is_prot:
+                        JOBS.log(f"Protected {pid} ({prot_reason} lock preserved; skipped)")
+                    else:
+                        layout = ensure_page_layout(req.book_id, pnum, force=False)
+                        lpath = dirs["layouts"] / f"layout_{pid}.json"
+                        dpath = dirs["decoded"] / f"decoded_{pid}.json"
+                        snap_doc = json.loads(dpath.read_text(encoding="utf-8")) if dpath.exists() else None
+                        work_path = Path(layout["page_metadata"].get("source_path") or "")
+                        work_img = Image.open(work_path).convert("RGB") if work_path.exists() else None
+                        try:
+                            with _VLM_DECODE_LOCK:
+                                rep = rationalize_page(
+                                    layout,
+                                    snap_doc,
+                                    work_img,
+                                    audit_cli,
+                                    model=audit_model,
+                                    ifttt_rules=active_ifttt,
+                                    book_id=req.book_id,
+                                )
+                        finally:
+                            if work_img is not None:
+                                work_img.close()
+                        with get_page_lock(req.book_id, pnum):
+                            if dpath.exists():
+                                cur_doc = json.loads(dpath.read_text(encoding="utf-8"))
+                                cur_doc["rationalization"] = rep
+                                _atomic_write_json(dpath, cur_doc)
+                            else:
+                                layout["visual_audit"] = rep
+                                _atomic_write_json(lpath, layout)
+                        has_real_issue = (not rep.get("makes_sense")) and bool(rep.get("proposed_fixes") or rep.get("issues"))
+                        if has_real_issue:
+                            rstate = load_review_state(req.book_id)
+                            if (rstate.get(pid) or {}).get("status") != "verified":
+                                rstate[pid] = {
+                                    "status": "flagged",
+                                    "note": f"Visual Diff: {rep.get('verdict', 'Layout defect detected')}",
+                                }
+                                save_review_state(req.book_id, rstate)
+                        JOBS.log(
+                            f"Visual Diff {pid} ({rep['elapsed_s']}s): "
+                            f"ok={not has_real_issue}, fixes={len(rep.get('proposed_fixes') or [])}"
+                        )
                 else:
                     layout = ensure_page_layout(req.book_id, pnum, force=False)
                     pm = layout["page_metadata"]
@@ -2111,6 +2194,41 @@ def api_start_job(req: JobStartRequest):
                             else:
                                 JOBS.log(f"Cached {pid} (already decoded)")
                                 cursor._advance_cursor_from_decoded_page(existing)
+                        if needs_redecode and req.pre_ocr_visual_diff and audit_cli is not None:
+                            # Pre-OCR Side-by-Side Visual Diff Gate: catch broken tables/roles BEFORE slow OCR!
+                            is_prot, _ = _is_page_human_protected(req.book_id, pnum)
+                            if not is_prot:
+                                work_path = Path(layout["page_metadata"].get("source_path") or "")
+                                work_img = Image.open(work_path).convert("RGB") if work_path.exists() else None
+                                try:
+                                    rep = rationalize_page(
+                                        layout,
+                                        None,
+                                        work_img,
+                                        audit_cli,
+                                        model=audit_model,
+                                        ifttt_rules=active_ifttt,
+                                        book_id=req.book_id,
+                                    )
+                                finally:
+                                    if work_img is not None:
+                                        work_img.close()
+                                # Gate only blocks OCR when a concrete proposed fix OR deterministic geometry alert exists!
+                                if (not rep.get("makes_sense")) and (rep.get("proposed_fixes") or (rep.get("flow_audit") or {}).get("energy", 0) > 0):
+                                    lpath = dirs["layouts"] / f"layout_{pid}.json"
+                                    with get_page_lock(req.book_id, pnum):
+                                        layout["visual_audit"] = rep
+                                        _atomic_write_json(lpath, layout)
+                                    rstate = load_review_state(req.book_id)
+                                    rstate[pid] = {
+                                        "status": "flagged",
+                                        "note": f"Pre-OCR Visual Diff (OCR skipped): {rep.get('verdict', 'Fix layout first')}",
+                                    }
+                                    save_review_state(req.book_id, rstate)
+                                    JOBS.log(
+                                        f"Pre-OCR Gate FLAGGED {pid} ({rep['elapsed_s']}s, {len(rep.get('proposed_fixes') or [])} fixes) — skipped slow OCR!"
+                                    )
+                                    needs_redecode = False
                         if needs_redecode:
                             JOBS.log(f"Decoding {pid} ({pm['total_reading_blocks']} blocks, rot={pm['body_rotation_deg']}°)...")
                             pdoc = cursor.read_page(pnum, layout, force=True)
@@ -2126,17 +2244,18 @@ def api_start_job(req: JobStartRequest):
                             _atomic_write_json(dpath, pdoc)
                             JOBS.log(f"Done {pid} -> printed p.{pdoc.get('printed_page')} | glossary={len(cursor.state.live_glossary)} terms")
             except Exception as exc:
-                if _is_infra_error(exc) and decoder is not None:
+                if _is_infra_error(exc) and (decoder is not None or audit_cli is not None):
                     JOBS.log(
                         f"CIRCUIT BREAKER on {pid}: LAN VLM unreachable ({exc}). "
                         "NOT flagging page! Waiting up to 60s for host recovery..."
                     )
                     recovered = False
+                    probe_cli = decoder.client if decoder is not None else audit_cli
                     for _wait in range(6):
                         if JOBS.stop_event.is_set():
                             break
                         time.sleep(10)
-                        if decoder.client.is_reachable():
+                        if probe_cli.is_reachable():
                             recovered = True
                             JOBS.log(f"VLM recovered at {req.ollama_url}! Retrying {pid}...")
                             break
@@ -2154,7 +2273,7 @@ def api_start_job(req: JobStartRequest):
             with JOBS.lock:
                 JOBS.state["completed"] = idx
 
-        if not JOBS.stop_event.is_set() and req.mode not in ("layout_only", "refresh_unedited_layouts"):
+        if not JOBS.stop_event.is_set() and req.mode not in ("layout_only", "refresh_unedited_layouts", "visual_audit"):
             JOBS.log(f"Assembling book.md + rebuilding 768-d semantic index on {req.embed_url}...")
             try:
                 stats = rebuild_book_and_index(req.book_id, embed_url=req.embed_url)

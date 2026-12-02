@@ -622,7 +622,8 @@ def rationalize_page(
             det_alerts.append(ih["summary"])
             if ih["op"] != "flag":
                 det_fixes.append(ih)
-    overlay_b64 = _render_rationalizer_overlay(work_img, layout, max_dim=1180)
+    pre_ocr_mode = decoded is None
+    overlay_b64 = _render_rationalizer_overlay(work_img, layout, max_dim=980 if pre_ocr_mode else 1180)
 
     dec_by_short = {b["id"].split(":")[-1]: b for b in ((decoded or {}).get("blocks") or [])}
     rh_texts = (decoded or {}).get("running_headers") or []
@@ -662,16 +663,26 @@ def rationalize_page(
         ensure_ascii=False,
     )
 
+    pre_ocr_clause = (
+        "\nPRE-OCR LAYOUT-ONLY MODE: OCR has NOT been run yet, so `chars: 0` / empty text previews are NORMAL and NOT a defect! "
+        "Do NOT propose `reocr` and do NOT complain about missing text. Judge ONLY box boundaries, block roles (`table`/`header`/`note_or_legend`/`list`/`illustration`/`paragraph`), and reading-order arrows (LEFT vs RIGHT). "
+        "If the boxes and roles are mostly right (80/20 rule), return `makes_sense: true` with `proposed_fixes: []`!\n"
+        if pre_ocr_mode
+        else ""
+    )
+
     prompt = (
         "You are a meticulous tabletop RPG rulebook Quality Assurance (Visual Diff Rationalization) Agent.\n"
         "You are given a SIDE-BY-SIDE IMAGE comparing:\n"
         "  - LEFT: Clean original scanned page (unobstructed view of grouped table headers, rules, shading, and `*`/NOTE footnotes).\n"
         "  - RIGHT: Current layout overlay (role-tinted boxes + #N id[role] labels + cyan/red reading-order arrows).\n"
         "Plus the structured block JSON and deterministic geometry alerts.\n"
-        "Perform a visual diff (LEFT vs RIGHT) and answer: DOES THIS PAGE LAYOUT, TABLE STRUCTURE, READING ORDER, AND OCR MAKE SENSE?\n\n"
+        "Perform a visual diff (LEFT vs RIGHT) and answer: DOES THIS PAGE LAYOUT, TABLE STRUCTURE, READING ORDER, AND OCR MAKE SENSE?\n"
+        f"{pre_ocr_clause}\n"
         "CHECK FOR REAL DEFECTS ONLY (do NOT nitpick minor wording):\n"
-        "1. Table Headers & Grouped Super-Headers: On the LEFT, does a table have a multi-row or grouped column header that got detached/cut off above the green `table` box on the RIGHT? -> propose `merge` (new_role='table')!\n"
-        "2. Unmerged Small Table Units: On the LEFT, is there a single visual table/matrix that got shattered into 2+ small boxes on the RIGHT? -> propose `merge` (new_role='table')!\n"
+        "1. Table Structure & Column Headers: On the LEFT, does a table have a detached multi-row COLUMN header (e.g., level brackets `1-3  4-6`) cut off above the green `table` box on the RIGHT? -> propose `merge` (new_role='table'). "
+        "IMPORTANT: Keep Table TITLES (e.g. 'I.A. ATTACK MATRIX...', 'TABLE VIII...') as SEPARATE `header` blocks — NEVER propose merging a Table Title into the `table` body!\n"
+        "2. Misclassified Tables / Unmerged Small Units: Is a shaded or ruled table on the LEFT wrongly tagged `illustration` or `paragraph` on the RIGHT (`retag` -> `table`), OR shattered into 2+ small boxes (`merge` -> `table`)?\n"
         "3. Table Notes, Footnotes & Lists: Is a note directly below a table swallowed inside the table (`split`), "
         "left as an unlinked `paragraph` instead of `note_or_legend` (`link_note`), OR is a bulleted/numbered list shattered into 3+ single-line boxes (`merge` with new_role='list')?\n"
         "4. Reading Order: Look at the arrows on the RIGHT! Red arrows, crossing arrows, or L->R->L zigzags mean reading order is broken.\n"
@@ -700,12 +711,14 @@ def rationalize_page(
         images_b64=[overlay_b64] if overlay_b64 else None,
         temperature=0.0,
         num_ctx=8192,
-        num_predict=1100,
+        num_predict=650 if pre_ocr_mode else 1100,
         json_mode=True,
         think=False,
     )
     parsed = _safe_json_loads(raw) or {}
     llm_fixes = _sanitize_proposals(parsed.get("proposed_fixes"), layout, uncovered)
+    if pre_ocr_mode:
+        llm_fixes = [f for f in llm_fixes if f.get("op") != "reocr"]
 
     # Merge deterministic structural fixes (deduplicated) ahead of LLM fixes so real geometry bugs are NEVER missed!
     fixes: list[dict[str, Any]] = []

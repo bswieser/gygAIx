@@ -58,6 +58,8 @@ class TestHeadlessUIRendering(unittest.TestCase):
                     if name == "studio":
                         self.assertEqual(page.locator("#btnIftttRules").count(), 1)
                         self.assertEqual(page.locator("#btnRefreshLayouts").count(), 1)
+                        self.assertEqual(page.locator("#btnVisualAudit").count(), 1)
+                        self.assertEqual(page.locator("#chkPreOcrDiff").count(), 1)
                         self.assertIsNotNone(page.locator("#pageCanvas").bounding_box())
                     elif name == "reader":
                         body_txt = page.locator("body").inner_text()

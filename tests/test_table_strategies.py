@@ -244,6 +244,76 @@ class TestTableStrategiesAndRationalizer(unittest.TestCase):
         self.assertEqual([r[0] for r in st2["rows"]], ["01 to 25", "01 to 25", "26 to 50", "26 to 50"])
         self.assertIn("| 26 to 50 | Mind Thrust | 15 |", md2)
 
+    def test_pre_ocr_rationalize_and_apply_on_undecoded_page(self):
+        import tempfile
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        import server
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "workspace"
+            bdir = ws / "preocr_book"
+            (bdir / "layouts").mkdir(parents=True)
+            (bdir / "pages_decoded").mkdir(parents=True)
+            img_path = bdir / "p-1.jpg"
+            Image.new("RGB", (600, 900), (255, 255, 255)).save(img_path)
+
+            lay = {
+                "page_metadata": {
+                    "page_id": "p-1",
+                    "source_path": str(img_path),
+                    "source_width": 600,
+                    "source_height": 900,
+                    "work_width": 600,
+                    "work_height": 900,
+                    "highres_width": 1200,
+                    "highres_height": 1800,
+                },
+                "blocks": [
+                    {"id": "block_1", "role": "illustration", "reading_order": 1, "bbox": [40, 100, 560, 420]},
+                ],
+            }
+            (bdir / "layouts" / "layout_p-1.json").write_text(json.dumps(lay), encoding="utf-8")
+
+            class _StubCli:
+                def __init__(self, *args, **kwargs):
+                    pass
+                def is_reachable(self):
+                    return True
+                def resolve_model(self, m, fallbacks):
+                    return m
+                def chat(self, *args, **kwargs):
+                    return json.dumps({
+                        "makes_sense": False,
+                        "confidence": 0.91,
+                        "verdict": "block_1 is a shaded table wrongly tagged illustration.",
+                        "issues": ["block_1 should be table"],
+                        "proposed_fixes": [
+                            {"op": "retag", "block_id": "block_1", "new_role": "table", "reason": "Shaded table"},
+                            {"op": "reocr", "block_id": "block_1", "reason": "Should be stripped in pre-OCR mode"},
+                        ],
+                    })
+
+            with patch.object(server, "WORKSPACE_DIR", ws), patch.object(server, "OllamaClient", _StubCli):
+                client = TestClient(server.app)
+                # Pre-OCR rationalize works with NO decoded_p-1.json!
+                r_rat = client.post("/api/books/preocr_book/page/1/rationalize", json={"auto_flag": True})
+                self.assertEqual(r_rat.status_code, 200)
+                data = r_rat.json()
+                self.assertIsNone(data["decoded"])
+                # Verify `reocr` op was stripped in pre-OCR mode, leaving only the layout `retag` fix!
+                fixes = data["rationalization"]["proposed_fixes"]
+                self.assertEqual(len(fixes), 1)
+                self.assertEqual(fixes[0]["op"], "retag")
+                self.assertEqual(data["review"]["status"], "flagged")
+
+                # Applying pre-OCR layout fix updates layout_p-1.json cleanly without needing decoded JSON!
+                r_app = client.post("/api/books/preocr_book/page/1/rationalize/apply", json={"fix_indices": [0]})
+                self.assertEqual(r_app.status_code, 200)
+                updated_lay = json.loads((bdir / "layouts" / "layout_p-1.json").read_text(encoding="utf-8"))
+                self.assertEqual(updated_lay["blocks"][0]["role"], "table")
+                self.assertNotIn("visual_audit", updated_lay)
+
     def test_list_block_strategy_and_3_level_list_markdown_normalizer(self):
         from src.book_cursor import DivideAndConquerDecoder
         from src.table_strategies import LayoutContext, ListBlockStrategy
