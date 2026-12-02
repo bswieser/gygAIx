@@ -277,13 +277,41 @@ def slice_tall_table_with_header(
     h_proj = np.mean(ink, axis=1)
 
     # Find header cutoff (first clean blank valley after top 5%..22%)
-    h_start = int(h * 0.05)
-    h_end = int(h * min(0.24, header_height_ratio + 0.08))
+    # Locate multi-row header bottom boundary (prefer horizontal rule or first shaded data row so
+    # stacked 2-3 row grouped headers are NEVER sliced in half!)
+    h_start = int(h * 0.04)
+    h_end = int(h * min(0.28, header_height_ratio + 0.14))
     header_y = int(h * header_height_ratio)
-    for y in range(h_start, h_end):
-        if h_proj[y] <= 0.004:
-            header_y = y + 2
-            break
+
+    # 1. Prefer the bottom-most horizontal ruling line inside the header zone
+    rule_ys = [
+        y for y in range(h_start, h_end)
+        if h_proj[y] >= 0.32 and (y + 3 < h and h_proj[y + 3] <= 0.03)
+    ]
+    if rule_ys:
+        header_y = min(h - 1, rule_ys[-1] + 3)
+    else:
+        # 2. Check for start of first shaded alternating band (raw grayscale drop >= 14 levels)
+        row_meds = np.median(gray[h_start:h_end, :], axis=1)
+        paper_w = float(np.percentile(gray, 90))
+        shaded_rel = np.where(row_meds <= paper_w - 14.0)[0]
+        if len(shaded_rel) > 0 and int(shaded_rel[0]) >= 12:
+            header_y = h_start + int(shaded_rel[0])
+        else:
+            # 3. Fallback: widest blank gap in [0.06*h, 0.22*h] (avoids splitting tight wrapped header lines)
+            gap_lo = int(h * 0.06)
+            gap_hi = int(h * min(0.22, header_height_ratio + 0.08))
+            best_gap = (0, header_y)
+            cur_run = 0
+            for y in range(gap_lo, gap_hi):
+                if h_proj[y] <= 0.004:
+                    cur_run += 1
+                    if cur_run > best_gap[0]:
+                        best_gap = (cur_run, y + 1)
+                else:
+                    cur_run = 0
+            if best_gap[0] >= 2:
+                header_y = best_gap[1]
 
     header_strip = table_img.crop((0, 0, w, header_y))
     body_h = h - header_y
@@ -590,7 +618,7 @@ class DivideAndConquerDecoder:
         indent_prof = detect_crop_indentation_profile(full_crop)
         prose_slices = (
             slice_tall_prose_block(full_crop, max_slice_height=1050, indent_profile=indent_prof)
-            if (role in ("paragraph", "note_or_legend") and full_crop.height > 1150)
+            if (role in ("paragraph", "list", "note_or_legend") and full_crop.height > 1150)
             else [full_crop]
         )
 
@@ -653,6 +681,9 @@ class DivideAndConquerDecoder:
                 ):
                     text = retry_text
                     self_corrected = True
+
+        if role == "list" and text:
+            text = self.normalize_list_markdown(text)
 
         return {
             "content": text,
@@ -1454,11 +1485,15 @@ class DivideAndConquerDecoder:
             prompt = (
                 f"Context: {section_hint}.\n"
                 f"Domain terms (use exact spelling if visible): {glossary_hint}\n"
-                "Transcribe this RPG manual table EXACTLY into strict GitHub-Flavored Markdown table syntax.\n"
-                "- Preserve every column header, dice range (e.g., 01-15, 1-6/1-6/3-18), symbol (*, **, —), and row.\n"
+                "Transcribe this RPG manual table into PURE, CLEAN GitHub-Flavored Markdown (NO HTML tags, NO <table>/<tr>/<td>/colspan).\n"
+                "- GROUPED / MULTI-ROW HEADERS: Flatten any spanning super-header into each sub-column header using `Group: SubCol` encoding "
+                "(e.g., if 'Attacker Level' spans '1-3', '4-6', '7-9', write `| Attacker Level: 1-3 | Attacker Level: 4-6 | Attacker Level: 7-9 |`).\n"
+                "- WRAPPED HEADERS: Join multi-line column headers with a space inside ONE header cell (never spill header words into data row 1).\n"
+                "- Preserve every dice range (e.g., 01-15, 1-6/1-6/3-18), symbol (*, **, —), and row verbatim.\n"
                 f"{indent_rule}"
-                "- CRITICAL: Every row MUST have the exact same number of columns as the header. Leave blank cells empty (|  |) rather than shifting columns left.\n"
-                "- Do NOT invent rows or change numbers. Output ONLY the Markdown table."
+                "- CRITICAL: Every table row MUST have the exact same number of columns as the header. Leave blank cells empty (|  |) rather than shifting columns left.\n"
+                "- TABLE NOTES: If footnotes or notes (e.g. `* ...`, `NOTE: ...`) appear directly below the table, place them as clean Markdown lines AFTER the table (do NOT cram them into table cells).\n"
+                "- Do NOT invent rows or change numbers. Output ONLY clean Markdown."
             )
             md = self._clean_ocr_response(
                 self.client.chat(
@@ -1516,20 +1551,96 @@ class DivideAndConquerDecoder:
                 "format each level as nested Markdown list items: top-level `- ITEM`, level-1 `  - SUBITEM`, level-2 `    - SUB-SUBITEM`."
             )
 
+        if role == "list":
+            max_lv = min(3, int((indent_profile or {}).get("max_level", 0)) + 1)
+            lines.append(
+                f"STRUCTURED LIST BLOCK (up to {max_lv} visual indent level(s)): "
+                "Transcribe this block into a PURE, CLEAN Markdown list (NO HTML <ul>/<ol>/<li>).\n"
+                "- Use `- Item` for bulleted/unmarked items, OR preserve exact ordered numbering/markers (`1. `, `2. `, `a. `, `b. `, or footnote digits `1. `, `2. `, `3. `, `4. ` for superscript `¹`/`²`/`³`/`⁴`).\n"
+                "- Encode 1-3 levels of visual indentation using EXACTLY 2 spaces per level: "
+                "level 1 (`- Item` or `1. Item`), level 2 (`  - Sub-item` or `  a. Sub-item`), level 3 (`    - Sub-sub-item`).\n"
+                "- Keep every word, number, and symbol verbatim. Output ONLY clean Markdown."
+            )
+            return "\n".join(lines)
+
         lines.append(
-            f"Block role: {role}. Transcribe the exact printed text in this crop verbatim. "
+            f"Block role: {role}. Transcribe the exact printed text in this crop verbatim into PURE Markdown (NO HTML tags like <table>, <tr>, <td>, <sub>, <sup>, <br>). "
             "Preserve bold lead-ins (**Term:**), italics (*text*), dice notation (2d6, d%, 1-4), and punctuation. "
-            "Do NOT summarize, rewrite, echo the section header, or add commentary. Output ONLY the transcribed text."
+            "Do NOT summarize, rewrite, echo the section header, or add commentary. Output ONLY clean Markdown."
         )
         return "\n".join(lines)
 
     @staticmethod
-    def _clean_ocr_response(text: str) -> str:
-        text = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I).strip()
+    def normalize_list_markdown(text: str) -> str:
+        """
+        Normalizes a `list` block's OCR output into clean 1-3 level standard GFM Markdown
+        (2 spaces per indent level, `- ` for bullets/unmarked lines, `1. ` / `a. ` for ordered
+        or superscript-numbered items, zero HTML).
+        """
+        sup_map = {"¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9"}
+        out_lines: list[str] = []
+        for raw in (text or "").splitlines():
+            if not raw.strip():
+                continue
+            expanded = raw.replace("\t", "  ")
+            lead_sp = len(expanded) - len(expanded.lstrip(" "))
+            depth = min(2, lead_sp // 2)  # 0 -> level 1, 1 -> level 2 (2sp), 2 -> level 3 (4sp)
+            indent = "  " * depth
+            body = expanded.strip()
+
+            # Convert leading superscript footnote digits (e.g. `¹ Thieves...` -> `1. Thieves...`)
+            if body and body[0] in sup_map:
+                num = sup_map[body[0]]
+                rest = body[1:].lstrip(" .)\t")
+                out_lines.append(f"{indent}{num}. {rest}")
+                continue
+
+            # Ordered list item (`1. `, `2) `, `a. `, `i. `)
+            m_ord = re.match(r"^((?:\d{1,3}|[a-zA-Z]|[ivxIVX]{1,4}))[.)]\s+(.+)$", body)
+            if m_ord:
+                out_lines.append(f"{indent}{m_ord.group(1)}. {m_ord.group(2).strip()}")
+                continue
+
+            # Bulleted list item (`- `, `* `, `• `, `▪ `, `— `, `– `)
+            m_bul = re.match(r"^(?:[-*•▪◦‣—–]+)\s+(.+)$", body)
+            if m_bul:
+                out_lines.append(f"{indent}- {m_bul.group(1).strip()}")
+                continue
+
+            # Unmarked line inside a `list` block -> promote cleanly to a `- ` bullet item
+            out_lines.append(f"{indent}- {body}")
+        return "\n".join(out_lines)
+
+    @classmethod
+    def _clean_ocr_response(cls, text: str) -> str:
+        text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S | re.I).strip()
         # Strip accidental markdown code fences
         if text.startswith("```"):
             text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
             text = re.sub(r"\s*```$", "", text)
+        text = text.strip()
+
+        # ZERO-HTML GUARANTEE (all roles!): compile ANY embedded HTML <table>...</table> into pure GFM Markdown!
+        if "<table" in text.lower() and "<tr" in text.lower():
+            def _repl_html_tbl(m: re.Match) -> str:
+                md_tbl, _st = cls._merge_markdown_table_slices([m.group(0)])
+                return "\n\n" + md_tbl + "\n\n"
+
+            text = re.sub(r"<table\b[^>]*>.*?</table>", _repl_html_tbl, text, flags=re.I | re.S)
+
+        # Strip/convert ANY stray inline HTML tags across all roles (<sub>, <sup>, <br>, <b>, <i>, <div>, etc.)
+        if "<" in text and ">" in text:
+            text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+            text = re.sub(r"</?(?:b|strong)\b[^>]*>", "**", text, flags=re.I)
+            text = re.sub(r"</?(?:i|em)\b[^>]*>", "*", text, flags=re.I)
+            text = re.sub(
+                r"</?(?:table|thead|tbody|tfoot|tr|td|th|sub|sup|p|div|span|ul|ol|li|h[1-6]|font|center|small|big|u|s|hr)\b[^>]*>",
+                "",
+                text,
+                flags=re.I,
+            )
+
+        text = re.sub(r"\n{3,}", "\n\n", text)
         return text.strip()
 
     @staticmethod
@@ -1568,75 +1679,517 @@ class DivideAndConquerDecoder:
         return None
 
     @staticmethod
-    def _html_table_to_rows(html: str) -> list[list[str]]:
-        """Parses simple HTML <table><tr><th>/<td> into a 2D list if olmocr2 outputs HTML tables."""
-        rows: list[list[str]] = []
-        for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, flags=re.I | re.S):
-            cells = []
-            for m in re.finditer(r"<t[hd]([^>]*)>(.*?)</t[hd]>", tr, flags=re.I | re.S):
-                attrs, inner = m.group(1), m.group(2)
-                txt = re.sub(r"<[^>]+>", " ", inner)
-                txt = re.sub(r"\s+", " ", txt).strip().replace("|", "\\|")
+    def _strip_html_to_clean_md(text: str) -> str:
+        """Converts any stray inline HTML tags into pure clean Markdown (zero HTML hacks)."""
+        s = str(text or "")
+        s = re.sub(r"<br\s*/?>", " ", s, flags=re.I)
+        s = re.sub(r"</?(?:b|strong)\b[^>]*>", "**", s, flags=re.I)
+        s = re.sub(r"</?(?:i|em)\b[^>]*>", "*", s, flags=re.I)
+        s = re.sub(r"<[^>]+>", " ", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        return s.replace("|", "\\|")
+
+    @classmethod
+    def _html_table_to_rows(cls, html: str) -> list[list[str]]:
+        """Backward-compatible wrapper returning flattened 2D rows from an HTML table."""
+        headers, data_rows, *_rest = cls._parse_html_table_encoded(html)
+        return ([headers] + data_rows) if headers else data_rows
+
+    @classmethod
+    def _parse_html_table_encoded(cls, html: str) -> tuple[list[str], list[list[str]], list[str]]:
+        """
+        Parses HTML <table> (expanding BOTH colspan and rowspan) and encodes multi-row
+        grouped <th> / <thead> headers into flat `Group: SubCol` pure Markdown columns.
+        Also extracts any trailing note lines outside </table>.
+        """
+        # Preserve any leading pre-note lines printed BEFORE the table + trailing note lines AFTER
+        pre_notes: list[str] = []
+        before_tbl = re.split(r"<table\b", html, maxsplit=1, flags=re.I)[0] if "<table" in html.lower() else ""
+        for ln in before_tbl.splitlines():
+            clean_ln = re.sub(r"<[^>]+>", " ", ln).strip()
+            if clean_ln and len(clean_ln) >= 2:
+                pre_notes.append(clean_ln)
+        notes: list[str] = []
+        after_tbl = re.split(r"</table\s*>", html, flags=re.I)[-1] if "</table" in html.lower() else ""
+        for ln in after_tbl.splitlines():
+            clean_ln = re.sub(r"<[^>]+>", " ", ln).strip()
+            if clean_ln and len(clean_ln) >= 2:
+                notes.append(clean_ln)
+
+        tr_matches = list(re.finditer(r"<tr[^>]*>(.*?)</tr>", html, flags=re.I | re.S))
+        if not tr_matches:
+            return [], [], notes, pre_notes, [], {}, "simple"
+
+        # Expand rowspan & colspan onto a dense 2D grid, tracking header rows
+        grid: list[list[str]] = []
+        is_header_flags: list[bool] = []
+        # active_rowspans[col] = (remaining_rows, text, is_header_cell)
+        active_rowspans: dict[int, tuple[int, str, bool]] = {}
+
+        for tr_m in tr_matches:
+            tr_html = tr_m.group(1)
+            cell_matches = list(re.finditer(r"<(t[hd])([^>]*)>(.*?)</\1>", tr_html, flags=re.I | re.S))
+            if not cell_matches and not active_rowspans:
+                continue
+
+            row_vals: list[str] = []
+            col = 0
+            th_count = 0
+            td_count = 0
+
+            def _consume_rowspans():
+                nonlocal col
+                while col in active_rowspans:
+                    rem, rtxt, r_is_th = active_rowspans[col]
+                    row_vals.append(rtxt)
+                    if rem <= 1:
+                        del active_rowspans[col]
+                    else:
+                        active_rowspans[col] = (rem - 1, rtxt, r_is_th)
+                    col += 1
+
+            for cm in cell_matches:
+                _consume_rowspans()
+                tag, attrs, inner = cm.group(1).lower(), cm.group(2), cm.group(3)
+                is_th = tag == "th"
+                if is_th:
+                    th_count += 1
+                else:
+                    td_count += 1
+                txt = cls._strip_html_to_clean_md(inner)
                 cspan_m = re.search(r"colspan\s*=\s*[\"']?(\d+)", attrs, flags=re.I)
-                cspan = int(cspan_m.group(1)) if cspan_m else 1
-                cells.append(txt)
-                for _ in range(max(0, cspan - 1)):
-                    cells.append("")
-            if cells:
-                rows.append(cells)
-        return rows
+                rspan_m = re.search(r"rowspan\s*=\s*[\"']?(\d+)", attrs, flags=re.I)
+                cspan = max(1, int(cspan_m.group(1))) if cspan_m else 1
+                rspan = max(1, int(rspan_m.group(1))) if rspan_m else 1
+
+                for k in range(cspan):
+                    # For multi-column header spans, propagate the group label to EVERY spanned column!
+                    # For data cells, keep text in first cell and blank in spanned tail cells.
+                    cell_txt = txt if (k == 0 or is_th) else ""
+                    row_vals.append(cell_txt)
+                    if rspan > 1:
+                        active_rowspans[col] = (rspan - 1, txt if is_th else "", is_th)
+                    col += 1
+
+            _consume_rowspans()
+            if row_vals:
+                grid.append(row_vals)
+                is_header_flags.append(th_count > 0 and td_count == 0)
+
+        if not grid:
+            return [], [], notes, pre_notes, [], {}, "simple"
+
+        ncols = max(len(r) for r in grid)
+        for r in grid:
+            if len(r) < ncols:
+                r.extend([""] * (ncols - len(r)))
+
+        # Collect contiguous leading <th> rows (or row 0 if none used <th>)
+        n_hdr = 0
+        for flag in is_header_flags:
+            if flag:
+                n_hdr += 1
+            else:
+                break
+        if n_hdr == 0:
+            n_hdr = 1
+
+        # Also check if row 0 had a colspan-grouped header even when coded with <td>
+        hdr_rows = grid[:n_hdr]
+        data_rows = grid[n_hdr:]
+        enc = cls.encode_grouped_table_headers(hdr_rows, data_rows)
+        all_pre = pre_notes + [pn for pn in enc["pre_notes"] if pn not in pre_notes]
+        return enc["headers"], enc["rows"], notes, all_pre, enc["header_groups"], enc["group_legend"], enc["header_strategy"]
+
+    @staticmethod
+    def _looks_like_prose_or_dice_row(cells: list[str]) -> bool:
+        """Returns True if row clearly looks like a body/dice data row rather than a sub-header row."""
+        non_empty = [c.strip() for c in cells if c.strip()]
+        if not non_empty:
+            return False
+        # Long prose sentence in any cell
+        if any(len(c) > 40 for c in non_empty):
+            return True
+        # Classic RPG 2-col dice table row (e.g. `01-15 | Orc warriors`) — NOT a horizontal row of level brackets (`1-3 | 4-6 | 7-9`)!
+        if (
+            re.match(r"^\d{1,3}\s*[-–]\s*\d{1,3}$", non_empty[0])
+            and len(non_empty) == 2
+            and not re.match(r"^\d{1,3}\s*[-–]\s*\d{1,3}\+?$", non_empty[1])
+        ):
+            return True
+        return False
+
+    @classmethod
+    def encode_grouped_table_headers(
+        cls,
+        header_rows: list[list[str]],
+        data_rows: list[list[str]],
+    ) -> dict[str, Any]:
+        """
+        3-Strategy Clean-Markdown Table Header Encoder (zero HTML, Option A inferred pre-notes):
+          0. Fixes left-shifted sub-header rows (e.g. `1-3 | 4-6 | ... | 19+ | ""` under
+             `Opponent Armor Class | 20-sided Die Score... | "" | ...`).
+          1. `single_span_to_pre_note`: When 1 super-header spans all columns except <=1 stub
+             column (`cols - 1` or `cols`), breaks the super-header out into `pre_notes` and
+             keeps column headers ultra-clean (`| Opponent Armor Class | 1-3 | 4-6 | ... |`).
+          2. `keyed_group_legend`: When >=2 distinct column groupings exist and any group label
+             is long (>14 chars), assigns compact legend keys (`A`, `B`, ...) in `pre_notes`
+             (`**Column Groups:** **A** = ...; **B** = ...`) and encodes columns as `A: 1-3`.
+          3. `flat_prefix`: When >=2 short distinct groupings (<=14 chars) or a partial group
+             exist, flattens directly inline (`Group: SubCol`).
+        """
+        if not header_rows:
+            return {
+                "headers": [],
+                "rows": data_rows,
+                "pre_notes": [],
+                "header_groups": [],
+                "group_legend": {},
+                "header_strategy": "simple",
+            }
+
+        ncols = max([len(r) for r in header_rows] + [len(r) for r in data_rows] + [1])
+        hdrs = [list(r) + [""] * (ncols - len(r)) for r in header_rows]
+        rows = [list(r) + [""] * (ncols - len(r)) for r in data_rows]
+
+        # Step 0: Detect sparse 2-row Markdown grouped header (including left-shifted sub-header rows!)
+        if len(hdrs) == 1 and len(rows) >= 2:
+            r0 = [c.strip() for c in hdrs[0]]
+            r1 = [c.strip() for c in rows[0]]
+            empty_in_r0 = [i for i, c in enumerate(r0) if not c]
+            non_empty_in_r0 = [i for i, c in enumerate(r0) if c]
+            trailing_blanks = [i for i in empty_in_r0 if any(j < i for j in non_empty_in_r0)]
+
+            if (
+                non_empty_in_r0
+                and trailing_blanks
+                and not cls._looks_like_prose_or_dice_row(r1)
+                and all(len(c) <= 36 for c in r1)
+            ):
+                # Check for left-shifted sub-header row (common when col 0 has rowspan=2 like DMG p-75!):
+                # r0 has stub col 0 + super-header in col 1 + trailing blanks, while r1 has non-empty col 0..N-2 and blank col N-1.
+                r1_aligned = list(r1)
+                if (
+                    ncols >= 3
+                    and r0[0]
+                    and r0[1]
+                    and not r0[-1]
+                    and r1_aligned[0]
+                    and not r1_aligned[-1]
+                ):
+                    trailing_empty_r1 = 0
+                    for c in reversed(r1_aligned):
+                        if not c:
+                            trailing_empty_r1 += 1
+                        else:
+                            break
+                    # Count leading single-col stubs in r0 before the spanning super-header
+                    first_blank_r0 = trailing_blanks[0]
+                    stub_cnt = max(1, first_blank_r0 - 1)
+                    if trailing_empty_r1 == stub_cnt and stub_cnt == 1:
+                        r1_aligned = [""] + r1_aligned[:-1]
+
+                fills_blanks = sum(1 for i in empty_in_r0 if r1_aligned[i])
+                if fills_blanks >= max(1, len(empty_in_r0) - 1):
+                    # Propagate group label rightward across its contiguous blank span in r0
+                    prop_r0 = list(r0)
+                    cur_grp = ""
+                    for i in range(ncols):
+                        val = prop_r0[i]
+                        if val:
+                            # If col 0 is a stub whose r1 cell is blank, do NOT propagate col 0 rightward!
+                            if i == 0 and not r1_aligned[0] and ncols >= 2 and prop_r0[1]:
+                                cur_grp = ""
+                            else:
+                                cur_grp = val
+                        elif cur_grp and r1_aligned[i]:
+                            prop_r0[i] = cur_grp
+                    hdrs = [prop_r0, r1_aligned]
+                    rows = rows[1:]
+
+        if len(hdrs) == 1:
+            flat_single = [c.strip() for c in hdrs[0]]
+            # De-flatten already-prefixed `Group: Sub` headers (e.g. VLM output from previous prompt!)
+            # so they STILL get upgraded cleanly by Strategy 1 (`single_span_to_pre_note`) or Strategy 2 (`keyed_group_legend`)!
+            # Also recovers left-shifted dummy tail columns like `['Opponent AC: 0', 'Super: 1-2', ..., 'Col 11']`!
+            prefixed_idx = [i for i, c in enumerate(flat_single) if ": " in c]
+            if len(prefixed_idx) >= 2:
+                # Check for left-shifted stub+tail (`Col N` or blank at end while col 0 has `Stub: first_sub`)
+                if (
+                    ncols >= 3
+                    and ": " in flat_single[0]
+                    and (not flat_single[-1] or re.match(r"^Col\s+\d+$", flat_single[-1], re.I))
+                    and all(": " in flat_single[i] for i in range(1, ncols - 1))
+                ):
+                    stub_lbl, first_sub = flat_single[0].split(": ", 1)
+                    main_grp = flat_single[1].split(": ", 1)[0].strip()
+                    other_subs = [flat_single[i].split(": ", 1)[1].strip() for i in range(1, ncols - 1)]
+                    top_rebuilt = [stub_lbl.strip()] + [main_grp] * (ncols - 1)
+                    leaf_rebuilt = [""] + [first_sub.strip()] + other_subs
+                    hdrs = [top_rebuilt, leaf_rebuilt]
+                else:
+                    # Split existing `Group: Sub` tokens back into 2 rows for strategy selection
+                    top_rebuilt = []
+                    leaf_rebuilt = []
+                    for c in flat_single:
+                        if ": " in c:
+                            g, s = c.split(": ", 1)
+                            top_rebuilt.append(g.strip())
+                            leaf_rebuilt.append(s.strip())
+                        else:
+                            top_rebuilt.append(c)
+                            leaf_rebuilt.append("")
+                    # Only promote to 2-row strategy selector if a group repeats across >=2 columns
+                    grp_counts: dict[str, int] = {}
+                    for g in top_rebuilt:
+                        if g:
+                            grp_counts[g] = grp_counts.get(g, 0) + 1
+                    if any(v >= 2 for v in grp_counts.values()):
+                        hdrs = [top_rebuilt, leaf_rebuilt]
+
+        if len(hdrs) == 1:
+            flat_single = [c.strip() for c in hdrs[0]]
+            return {
+                "headers": flat_single,
+                "rows": rows,
+                "pre_notes": [],
+                "header_groups": cls.extract_header_groups(flat_single),
+                "group_legend": {},
+                "header_strategy": "simple",
+            }
+
+        # Step 1: Extract distinct multi-column group spans from top row(s) over leaf row
+        leaf_row = [c.strip() for c in hdrs[-1]]
+        top_row: list[str] = []
+        for c in range(ncols):
+            upper_parts: list[str] = []
+            for r in hdrs[:-1]:
+                tok = r[c].strip()
+                if tok and (not upper_parts or upper_parts[-1].lower() != tok.lower()):
+                    upper_parts.append(tok)
+            top_row.append(": ".join(upper_parts))
+
+        # Build contiguous spans of identical non-empty top_row labels where leaf_row has distinct sub-headers
+        raw_spans: list[dict[str, Any]] = []
+        for c in range(ncols):
+            g = top_row[c]
+            sub = leaf_row[c]
+            if not g or not sub or g.lower() == sub.lower():
+                continue
+            if raw_spans and raw_spans[-1]["group"] == g and raw_spans[-1]["end_col"] == c - 1:
+                raw_spans[-1]["end_col"] = c
+                raw_spans[-1]["subcolumns"].append(sub)
+            else:
+                raw_spans.append({"group": g, "start_col": c, "end_col": c, "subcolumns": [sub]})
+
+        multi_spans = [sp for sp in raw_spans if (sp["end_col"] - sp["start_col"] + 1) >= 2]
+        grouped_cols = {c for sp in multi_spans for c in range(sp["start_col"], sp["end_col"] + 1)}
+        stub_cols = ncols - len(grouped_cols)
+
+        pre_notes: list[str] = []
+        group_legend: dict[str, str] = {}
+        headers_out: list[str] = []
+
+        # Step 2: Apply 3-Strategy Table Header Selector!
+        # Strategy 1: Single super-header spanning all columns except <=1 stub (`cols - 1` or `cols`) -> Preceding Note!
+        if len(multi_spans) == 1 and stub_cols <= 1:
+            sp = multi_spans[0]
+            pre_notes.append(f"*{sp['group']}*")
+            for c in range(ncols):
+                if c in grouped_cols:
+                    headers_out.append(leaf_row[c] or f"Col {c + 1}")
+                else:
+                    headers_out.append(top_row[c] or leaf_row[c] or f"Col {c + 1}")
+            return {
+                "headers": headers_out,
+                "rows": rows,
+                "pre_notes": pre_notes,
+                "header_groups": multi_spans,
+                "group_legend": {},
+                "header_strategy": "single_span_to_pre_note",
+            }
+
+        # Strategy 2: >=2 distinct column groupings with any long group name (>14 chars) -> Keyed Legend (`A`, `B`, ...)
+        if len(multi_spans) >= 2 and any(len(sp["group"]) > 14 for sp in multi_spans):
+            col_to_key: dict[int, str] = {}
+            label_to_key: dict[str, str] = {}
+            key_idx = 0
+            for sp in multi_spans:
+                lbl = sp["group"]
+                if lbl not in label_to_key:
+                    k = chr(ord("A") + key_idx) if key_idx < 26 else f"G{key_idx + 1}"
+                    key_idx += 1
+                    label_to_key[lbl] = k
+                    group_legend[k] = lbl
+                k = label_to_key[lbl]
+                sp["key"] = k
+                for c in range(sp["start_col"], sp["end_col"] + 1):
+                    col_to_key[c] = k
+            legend_str = "; ".join(f"**{k}** = {v}" for k, v in group_legend.items())
+            pre_notes.append(f"**Column Groups:** {legend_str}")
+            for c in range(ncols):
+                if c in col_to_key:
+                    headers_out.append(f"{col_to_key[c]}: {leaf_row[c]}")
+                else:
+                    parts = [p for p in (top_row[c], leaf_row[c]) if p]
+                    dedup = [parts[0]] + [p for p in parts[1:] if p.lower() != parts[0].lower()] if parts else []
+                    headers_out.append(": ".join(dedup) if dedup else f"Col {c + 1}")
+            return {
+                "headers": headers_out,
+                "rows": rows,
+                "pre_notes": pre_notes,
+                "header_groups": multi_spans,
+                "group_legend": group_legend,
+                "header_strategy": "keyed_group_legend",
+            }
+
+        # Strategy 3: Flat inline `Group: SubCol` prefix (short distinct groupings or partial group)
+        for c in range(ncols):
+            parts = []
+            for r in hdrs:
+                tok = r[c].strip()
+                if tok and (not parts or parts[-1].lower() != tok.lower()):
+                    parts.append(tok)
+            headers_out.append(": ".join(parts) if parts else f"Col {c + 1}")
+
+        return {
+            "headers": headers_out,
+            "rows": rows,
+            "pre_notes": [],
+            "header_groups": multi_spans or cls.extract_header_groups(headers_out),
+            "group_legend": {},
+            "header_strategy": "flat_prefix" if multi_spans else "simple",
+        }
+
+    @classmethod
+    def flatten_grouped_headers(
+        cls,
+        header_rows: list[list[str]],
+        data_rows: list[list[str]],
+    ) -> tuple[list[str], list[list[str]]]:
+        """Backward-compatible wrapper returning `(headers, rows)` from `encode_grouped_table_headers`."""
+        enc = cls.encode_grouped_table_headers(header_rows, data_rows)
+        return enc["headers"], enc["rows"]
+
+    @staticmethod
+    def extract_header_groups(headers: list[str]) -> list[dict[str, Any]]:
+        """Extracts structured group-span metadata from flattened `Group: SubCol` Markdown headers."""
+        groups: list[dict[str, Any]] = []
+        for idx, h in enumerate(headers):
+            if ": " in h:
+                grp, sub = h.split(": ", 1)
+                grp, sub = grp.strip(), sub.strip()
+                if groups and groups[-1]["group"] == grp and groups[-1]["end_col"] == idx - 1:
+                    groups[-1]["end_col"] = idx
+                    groups[-1]["subcolumns"].append(sub)
+                else:
+                    groups.append({"group": grp, "start_col": idx, "end_col": idx, "subcolumns": [sub]})
+        return groups
 
     @classmethod
     def _merge_markdown_table_slices(cls, slices: list[str]) -> tuple[str, dict[str, Any]]:
         headers: list[str] = []
         rows: list[list[str]] = []
+        pre_notes: list[str] = []
+        notes: list[str] = []
+        header_groups: list[dict[str, Any]] = []
+        group_legend: dict[str, str] = {}
+        header_strategy = "simple"
+
+        def _append_unique(target: list[str], items: list[str]) -> None:
+            for item in items:
+                s = item.strip()
+                if s and s not in target:
+                    target.append(s)
 
         for md in slices:
-            # Handle HTML <table> output seamlessly (common with olmOCR-2)
+            # Handle HTML <table> output seamlessly -> compiled into pure GFM Markdown (zero HTML!)
             if "<table" in md.lower() and "<tr" in md.lower():
-                parsed_rows = cls._html_table_to_rows(md)
-                if not parsed_rows:
+                h_html, r_html, n_html, pre_html, hg_html, gl_html, strat_html = cls._parse_html_table_encoded(md)
+                _append_unique(pre_notes, pre_html)
+                _append_unique(notes, n_html)
+                if not h_html and not r_html:
                     continue
-                start_i = 0
                 if not headers:
-                    headers = parsed_rows[0]
-                    start_i = 1
-                elif [c.lower() for c in parsed_rows[0]] == [h.lower() for h in headers]:
-                    start_i = 1
-                for r in parsed_rows[start_i:]:
+                    headers = h_html
+                    header_groups = hg_html
+                    group_legend = gl_html
+                    header_strategy = strat_html
+                for r in r_html:
+                    if headers and [c.lower() for c in r] == [h.lower() for h in headers]:
+                        continue
                     if len(r) < len(headers):
                         r.extend([""] * (len(headers) - len(r)))
                     rows.append(r[: len(headers)] if headers else r)
                 continue
 
-            pipe_lines = [ln.strip() for ln in md.splitlines() if "|" in ln]
-            if not pipe_lines:
+            raw_lines = [ln.strip() for ln in md.splitlines() if ln.strip()]
+            pipe_idx = [i for i, ln in enumerate(raw_lines) if "|" in ln]
+            if not pipe_idx:
                 continue
-            data_start = 0
-            parsed_first = [c.strip() for c in pipe_lines[0].strip("|").split("|")]
-            if not headers:
-                headers = parsed_first
-                data_start = 1
-            elif len(parsed_first) == len(headers) and [c.lower() for c in parsed_first] == [
-                h.lower() for h in headers
-            ]:
-                data_start = 1
 
-            for ln in pipe_lines[data_start:]:
-                cells = [c.strip() for c in ln.strip("|").split("|")]
-                # Skip separator row (|---|---|)
+            # Preserve any leading pre-note lines printed before the pipe table (idempotent!)
+            first_pipe_i = pipe_idx[0]
+            leading = [
+                cls._strip_html_to_clean_md(ln).replace("\\|", "|")
+                for ln in raw_lines[:first_pipe_i]
+                if ln.strip() and not ln.strip().startswith("```")
+            ]
+            _append_unique(pre_notes, leading)
+
+            # Preserve any clean trailing footnote/note lines printed below the pipe table!
+            last_pipe_i = pipe_idx[-1]
+            trailing = [
+                cls._strip_html_to_clean_md(ln).replace("\\|", "|")
+                for ln in raw_lines[last_pipe_i + 1 :]
+                if ln.strip() and not ln.strip().startswith("```")
+            ]
+            _append_unique(notes, trailing)
+
+            pipe_lines = [raw_lines[i] for i in pipe_idx]
+            parsed_pipe_rows: list[list[str]] = []
+            for ln in pipe_lines:
+                cells = [cls._strip_html_to_clean_md(c) for c in ln.strip("|").split("|")]
                 if all(re.match(r"^:?-{2,}:?$", c) or c == "" for c in cells):
                     continue
-                if len(cells) < len(headers):
-                    cells.extend([""] * (len(headers) - len(cells)))
-                rows.append(cells[: len(headers)] if headers else cells)
+                parsed_pipe_rows.append(cells)
+
+            if not parsed_pipe_rows:
+                continue
+
+            enc = cls.encode_grouped_table_headers([parsed_pipe_rows[0]], parsed_pipe_rows[1:])
+            flat_h, flat_r = enc["headers"], enc["rows"]
+            _append_unique(pre_notes, enc["pre_notes"])
+            if not headers:
+                headers = flat_h
+                header_groups = enc["header_groups"]
+                group_legend = enc["group_legend"]
+                header_strategy = enc["header_strategy"]
+                rows.extend(flat_r)
+            else:
+                if len(flat_h) == len(headers) and [c.lower() for c in flat_h] == [h.lower() for h in headers]:
+                    add_rows = flat_r
+                else:
+                    add_rows = [flat_h] + flat_r
+                for r in add_rows:
+                    if len(r) < len(headers):
+                        r.extend([""] * (len(headers) - len(r)))
+                    rows.append(r[: len(headers)])
 
         if not headers and rows:
             headers = rows[0]
             rows = rows[1:]
 
         if not headers:
-            return "\n\n".join(slices), {"headers": [], "rows": []}
+            return "\n\n".join(slices), {
+                "headers": [],
+                "header_groups": [],
+                "group_legend": {},
+                "pre_notes": pre_notes,
+                "header_strategy": "simple",
+                "rows": [],
+                "notes": notes,
+            }
 
         md_lines = [
             "| " + " | ".join(headers) + " |",
@@ -1644,7 +2197,23 @@ class DivideAndConquerDecoder:
         ]
         for r in rows:
             md_lines.append("| " + " | ".join(r) + " |")
-        return "\n".join(md_lines), {"headers": headers, "rows": rows}
+        out_parts = []
+        if pre_notes:
+            out_parts.append("\n".join(pre_notes))
+        out_parts.append("\n".join(md_lines))
+        if notes:
+            out_parts.append("\n".join(notes))
+        out_md = "\n\n".join(out_parts)
+
+        return out_md, {
+            "headers": headers,
+            "header_groups": header_groups or cls.extract_header_groups(headers),
+            "group_legend": group_legend,
+            "pre_notes": pre_notes,
+            "header_strategy": header_strategy,
+            "rows": rows,
+            "notes": notes,
+        }
 
 
 # ======================================================================

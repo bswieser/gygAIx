@@ -23,6 +23,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from src.table_strategies import LayoutContext, TableStrategyPipeline
+
 
 @dataclass
 class LayoutConfig:
@@ -36,6 +38,7 @@ class LayoutConfig:
     ink_threshold: int = 215
     header_band_pct: float = 0.055
     footer_band_pct: float = 0.045
+    table_strategies: tuple[str, ...] = TableStrategyPipeline.DEFAULT_STRATEGIES
 
 
 @dataclass
@@ -57,6 +60,7 @@ class HybridLayoutEngine:
 
     def __init__(self, config: Optional[LayoutConfig] = None):
         self.cfg = config or LayoutConfig()
+        self.strategy_pipeline = TableStrategyPipeline(self.cfg.table_strategies)
 
     # ------------------------------------------------------------------
     # Public API
@@ -187,7 +191,24 @@ class HybridLayoutEngine:
         # shaded tables instead of false-triggering as illustrations!
         body_gray = gray[body_y1:body_y2, :] if body_rotation_deg == 0 else cv2.rotate(gray[body_y1:body_y2, :], cv2.ROTATE_90_CLOCKWISE)
         if body_rotation_deg == 0:
-            art_boxes, shaded_table_boxes = self._detect_illustrations(body_mask, body_gray)
+            art_boxes, _legacy_shaded = self._detect_illustrations(body_mask, body_gray)
+            # Strategy 1 (Raw Grayscale Band Detector with local edge-contrast check — replaces naive binary check!)
+            shaded_table_boxes = self.strategy_pipeline.detect_shaded_tables(body_mask, body_gray)
+            # Never let a detected shaded table also register as an illustration
+            if shaded_table_boxes and art_boxes:
+                clean_art = []
+                for ab in art_boxes:
+                    a_area = max(1, (ab[2] - ab[0]) * (ab[3] - ab[1]))
+                    ov_shaded = False
+                    for sb in shaded_table_boxes:
+                        ix1, iy1 = max(ab[0], sb[0]), max(ab[1], sb[1])
+                        ix2, iy2 = min(ab[2], sb[2]), min(ab[3], sb[3])
+                        if ix2 > ix1 and iy2 > iy1 and ((ix2 - ix1) * (iy2 - iy1)) / float(a_area) > 0.45:
+                            ov_shaded = True
+                            break
+                    if not ov_shaded:
+                        clean_art.append(ab)
+                art_boxes = clean_art
         else:
             art_boxes, shaded_table_boxes = [], []
 
@@ -211,6 +232,7 @@ class HybridLayoutEngine:
                 body_mask,
                 art_boxes,
                 shaded_table_boxes=shaded_table_boxes,
+                body_gray=body_gray,
                 min_col_gutter=min_col_gutter,
                 min_row_gutter=min_row_gutter,
             )
@@ -780,14 +802,16 @@ class HybridLayoutEngine:
         min_col_gutter: int,
         min_row_gutter: int,
         shaded_table_boxes: Optional[list[list[int]]] = None,
+        body_gray: Optional[np.ndarray] = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         shaded_table_boxes = shaded_table_boxes or []
         h, w = xy_mask.shape
         groups: list[dict[str, Any]] = []
         group_counter = 0
 
-        def trim(rx: int, ry: int, rw: int, rh: int) -> Optional[tuple[int, int, int, int]]:
-            sub = xy_mask[ry : ry + rh, rx : rx + rw]
+        def trim(rx: int, ry: int, rw: int, rh: int, mask_arr: Optional[np.ndarray] = None) -> Optional[tuple[int, int, int, int]]:
+            m = xy_mask if mask_arr is None else mask_arr
+            sub = m[ry : ry + rh, rx : rx + rw]
             ys, xs = np.where(sub)
             if len(ys) == 0:
                 return None
@@ -797,8 +821,9 @@ class HybridLayoutEngine:
             ty2 = min(ry + rh, ry + int(ys.max()) + 2)
             return tx1, ty1, tx2 - tx1, ty2 - ty1
 
-        def find_gaps(rx: int, ry: int, rw: int, rh: int, axis: str, min_gap: int, noise_tol: float):
-            sub = xy_mask[ry : ry + rh, rx : rx + rw]
+        def find_gaps(rx: int, ry: int, rw: int, rh: int, axis: str, min_gap: int, noise_tol: float, mask_arr: Optional[np.ndarray] = None):
+            m = xy_mask if mask_arr is None else mask_arr
+            sub = m[ry : ry + rh, rx : rx + rw]
             if sub.size == 0:
                 return []
             profile = np.mean(sub, axis=0) if axis == "v" else np.mean(sub, axis=1)
@@ -827,9 +852,25 @@ class HybridLayoutEngine:
                 if ix2 > ix1 and iy2 > iy1:
                     inter = (ix2 - ix1) * (iy2 - iy1)
                     area_a = max(1, (ab[2] - ab[0]) * (ab[3] - ab[1]))
-                    # If this region is essentially an illustration, stop splitting it!
-                    if inter / area_b > 0.65 or (inter / area_a > 0.85 and area_b < area_a * 1.35):
+                    # If this region is essentially an illustration (without absorbing adjacent text/footnotes above/below!), stop splitting!
+                    tight_vert = (by1 >= ab[1] - 18) and (by2 <= ab[3] + 18)
+                    if tight_vert and (inter / area_b > 0.72 or (inter / area_a > 0.88 and area_b < area_a * 1.15)):
                         return ab
+            return None
+
+        def matching_shaded_box(bx1: int, by1: int, bx2: int, by2: int) -> Optional[list[int]]:
+            area_b = max(1, (bx2 - bx1) * (by2 - by1))
+            for sb in shaded_table_boxes:
+                ix1, iy1 = max(bx1, sb[0]), max(by1, sb[1])
+                ix2, iy2 = min(bx2, sb[2]), min(by2, sb[3])
+                if ix2 > ix1 and iy2 > iy1:
+                    inter = (ix2 - ix1) * (iy2 - iy1)
+                    area_s = max(1, (sb[2] - sb[0]) * (sb[3] - sb[1]))
+                    # Require tight vertical bounds (just like matching_art_box!) so shaded tables
+                    # NEVER swallow Table Titles above or Table Notes below!
+                    tight_vert = (by1 >= sb[1] - 10) and (by2 <= sb[3] + 10)
+                    if tight_vert and (inter / area_b > 0.78 or (inter / area_s > 0.88 and area_b < area_s * 1.15)):
+                        return sb
             return None
 
         def make_leaf(x: int, y: int, rw: int, rh: int, parent_id: Optional[str], forced_role: Optional[str] = None):
@@ -858,75 +899,80 @@ class HybridLayoutEngine:
                 "meta": {},
             }
 
-        def recurse(rx: int, ry: int, rw: int, rh: int, depth: int, parent_id: Optional[str]) -> Optional[dict]:
+        def recurse(rx: int, ry: int, rw: int, rh: int, depth: int, parent_id: Optional[str], mask_arr: Optional[np.ndarray] = None) -> Optional[dict]:
             nonlocal group_counter
-            trimmed = trim(rx, ry, rw, rh)
+            m_cur = xy_mask if mask_arr is None else mask_arr
+            trimmed = trim(rx, ry, rw, rh, mask_arr=m_cur)
             if not trimmed:
                 return None
             tx, ty, tw, th = trimmed
 
-            # Never slice inside a protected illustration!
+            # Never slice inside a protected illustration or grey-shaded table!
             art_match = matching_art_box(tx, ty, tx + tw, ty + th)
             if art_match is not None:
-                # Union with the exact detected art bounds so nothing is clipped
                 ux1, uy1 = min(tx, art_match[0]), min(ty, art_match[1])
                 ux2, uy2 = max(tx + tw, art_match[2]), max(ty + th, art_match[3])
                 return make_leaf(ux1, uy1, ux2 - ux1, uy2 - uy1, parent_id, forced_role="illustration")
 
+            shade_match = matching_shaded_box(tx, ty, tx + tw, ty + th)
+            if shade_match is not None:
+                ux1, uy1 = min(tx, shade_match[0]), min(ty, shade_match[1])
+                ux2, uy2 = max(tx + tw, shade_match[2]), max(ty + th, shade_match[3])
+                return make_leaf(ux1, uy1, ux2 - ux1, uy2 - uy1, parent_id, forced_role="table")
+
             if depth >= self.cfg.max_depth:
                 return make_leaf(tx, ty, tw, th, parent_id)
 
-            # Innovation 3 from xycut.htm (refined):
-            # - Horizontal gap tolerance MUST stay tiny (<= 0.003) so short 1-2 word lines like
-            #   "x.p. — Experience points." on full-width pages are never swallowed as noise.
-            # - Vertical gap tolerance scales gently with block height.
             if self.cfg.adaptive_noise:
                 local_v_tol = max(0.002, min(0.018, 8.0 / max(1, th)))
                 local_h_tol = max(0.001, min(0.003, 2.0 / max(1, tw)))
             else:
                 local_v_tol = local_h_tol = self.cfg.base_noise_tol
 
+            protected_boxes = art_boxes + shaded_table_boxes
+
             def get_safe_v_gaps():
-                vg = find_gaps(tx, ty, tw, th, "v", min_col_gutter, local_v_tol)
-                # Do NOT split single thin text lines horizontally on em-dashes/wide spaces
+                # Strategy 2: In ANY full-width zone (`tw > 0.72*W`), first check for dominant 2-column
+                # center gutter (with 1-line bridge tolerance) so full-width bands never zipper!
+                if tw > w * 0.72 and th >= 90:
+                    dom = self.strategy_pipeline.find_center_gutter(
+                        m_cur, tx, ty, tw, th, w, protected_boxes, min_col_gutter
+                    )
+                    if dom is not None:
+                        return [dom]
+
+                vg = find_gaps(tx, ty, tw, th, "v", min_col_gutter, local_v_tol, mask_arr=m_cur)
                 if th < 24:
                     return []
-                # FIX for p-18 (N40 3-col split): At depth == 0 on full-page width, anchor on dominant
-                # center column gutter so internal table gaps inside Col 1 never split the whole page!
                 if depth == 0 and tw > w * 0.75 and len(vg) > 1:
                     center_gaps = [
                         g for g in vg if 0.42 * w <= (tx + g["start"] + g["size"] / 2.0) <= 0.58 * w
                     ]
                     if center_gaps:
                         vg = [max(center_gaps, key=lambda g: g["size"])]
-                # Never cut vertically THROUGH a detected illustration box
                 return [
                     g for g in vg
                     if not any(
-                        ab[0] + 6 < (tx + g["start"] + g["size"] // 2) < ab[2] - 6
-                        and not (ty + th <= ab[1] or ty >= ab[3])
-                        for ab in art_boxes
+                        pb[0] + 6 < (tx + g["start"] + g["size"] // 2) < pb[2] - 6
+                        and not (ty + th <= pb[1] or ty >= pb[3])
+                        for pb in protected_boxes
                     )
                 ]
 
             def get_safe_h_gaps():
-                hg = find_gaps(tx, ty, tw, th, "h", min_row_gutter, local_h_tol)
-                # Never cut horizontally THROUGH a detected illustration box
+                hg = find_gaps(tx, ty, tw, th, "h", min_row_gutter, local_h_tol, mask_arr=m_cur)
                 return [
                     g for g in hg
                     if not any(
-                        ab[1] + 6 < (ty + g["start"] + g["size"] // 2) < ab[3] - 6
-                        and not (tx + tw <= ab[0] or tx >= ab[2])
-                        for ab in art_boxes
+                        pb[1] + 6 < (ty + g["start"] + g["size"] // 2) < pb[3] - 6
+                        and not (tx + tw <= pb[0] or tx >= pb[2])
+                        for pb in protected_boxes
                     )
                 ]
 
-            # Alternating strategy:
-            # - Depth 0 (full page): try Vertical first (split into columns), fallback Horizontal.
-            # - Depth >= 1 (inside a column): try Horizontal first (separate paragraphs & stacked
-            #   tables like p-18 Col 1!), fallback Vertical (splits individual borderless tables
-            #   which are then cleanly re-aggregated below!).
             prefer_horizontal = (depth >= 1 and tw < w * 0.65)
+            axis: Optional[str] = None
+            gaps: list[dict[str, int]] = []
 
             if prefer_horizontal:
                 h_gaps = get_safe_h_gaps()
@@ -936,8 +982,6 @@ class HybridLayoutEngine:
                     v_gaps = get_safe_v_gaps()
                     if v_gaps:
                         axis, gaps = "v", v_gaps
-                    else:
-                        return make_leaf(tx, ty, tw, th, parent_id)
             else:
                 v_gaps = get_safe_v_gaps()
                 if v_gaps:
@@ -946,8 +990,39 @@ class HybridLayoutEngine:
                     h_gaps = get_safe_h_gaps()
                     if h_gaps:
                         axis, gaps = "h", h_gaps
-                    else:
-                        return make_leaf(tx, ty, tw, th, parent_id)
+
+            if not axis or not gaps:
+                # Dead-end wrap-around illustration/shaded-table carving (fixes DMG p-174 bottom third!):
+                # If a protected art/shaded box sits inside this region covering 10%..68% of its area,
+                # carve it out as an atomic leaf and recurse cleanly on the residual non-art mask!
+                reg_area = max(1, tw * th)
+                embedded: list[tuple[str, list[int]]] = []
+                for role_tag, plist in (("illustration", art_boxes), ("table", shaded_table_boxes)):
+                    for pb in plist:
+                        ix1, iy1 = max(tx, pb[0]), max(ty, pb[1])
+                        ix2, iy2 = min(tx + tw, pb[2]), min(ty + th, pb[3])
+                        if ix2 > ix1 and iy2 > iy1:
+                            ov_ratio = ((ix2 - ix1) * (iy2 - iy1)) / float(reg_area)
+                            if 0.08 <= ov_ratio <= 0.68:
+                                embedded.append((role_tag, [ix1, iy1, ix2, iy2]))
+                if embedded and depth < self.cfg.max_depth:
+                    res_mask = m_cur.copy()
+                    carved_children: list[dict[str, Any]] = []
+                    for rtag, eb in embedded:
+                        res_mask[eb[1] : eb[3], eb[0] : eb[2]] = 0
+                        carved_children.append(
+                            make_leaf(eb[0], eb[1], eb[2] - eb[0], eb[3] - eb[1], parent_id, forced_role=rtag)
+                        )
+                    rem_node = recurse(tx, ty, tw, th, depth + 1, parent_id, mask_arr=res_mask)
+                    if rem_node is not None:
+                        carved_children.append(rem_node)
+                    return {
+                        "type": "v_group" if tw > th else "h_group",
+                        "id": f"carve_{tx}_{ty}",
+                        "bbox": [tx, ty, tx + tw, ty + th],
+                        "children": carved_children,
+                    }
+                return make_leaf(tx, ty, tw, th, parent_id)
 
             group_counter += 1
             gid = f"group_{group_counter}"
@@ -961,27 +1036,26 @@ class HybridLayoutEngine:
                 g_abs = (tx if axis == "v" else ty) + g["start"]
                 if g_abs > cur:
                     if axis == "v":
-                        ch_node = recurse(cur, ty, g_abs - cur, th, depth + 1, gid)
+                        ch_node = recurse(cur, ty, g_abs - cur, th, depth + 1, gid, mask_arr=m_cur)
                     else:
-                        ch_node = recurse(tx, cur, tw, g_abs - cur, depth + 1, gid)
+                        ch_node = recurse(tx, cur, tw, g_abs - cur, depth + 1, gid, mask_arr=m_cur)
                     if ch_node:
                         children.append(ch_node)
                 cur = g_abs + g["size"]
             if end > cur:
                 if axis == "v":
-                    ch_node = recurse(cur, ty, end - cur, th, depth + 1, gid)
+                    ch_node = recurse(cur, ty, end - cur, th, depth + 1, gid, mask_arr=m_cur)
                 else:
-                    ch_node = recurse(tx, cur, tw, end - cur, depth + 1, gid)
+                    ch_node = recurse(tx, cur, tw, end - cur, depth + 1, gid, mask_arr=m_cur)
                 if ch_node:
                     children.append(ch_node)
 
             if not children:
                 return make_leaf(tx, ty, tw, th, parent_id)
 
-            # STEP 8: Borderless Table Column Re-Aggregation (Fixes p-18, p-34, p-35!)
-            # If this is a vertical_group INSIDE a column (not the full 2-column page split!),
-            # check if its sibling leaves are columns of a single borderless table.
-            if axis == "v" and tw < w * 0.62 and self._is_split_borderless_table(orig_body_mask, children, w):
+            # STEP 8: Borderless Table Column Re-Aggregation (supports single-col AND full-width >=3-col matrices!)
+            allow_table_merge = (tw < w * 0.62) or (len(children) >= 3)
+            if axis == "v" and allow_table_merge and self._is_split_borderless_table(orig_body_mask, children, w):
                 all_boxes = [c["bbox"] for c in children]
                 mx1 = min(b[0] for b in all_boxes)
                 my1 = min(b[1] for b in all_boxes)
@@ -1005,7 +1079,80 @@ class HybridLayoutEngine:
                 "children": children,
             }
 
-        root = recurse(0, 0, w, h, 0, None)
+        # Strategy 2: Horizontal Zone Decomposition around full-width art / shaded-table anchors!
+        zones = self.strategy_pipeline.build_zones(h, w, art_boxes, shaded_table_boxes)
+        zone_nodes: list[dict[str, Any]] = []
+        for z in zones:
+            if z["kind"] == "anchor":
+                ab = z["bbox"]
+                zone_nodes.append(
+                    make_leaf(ab[0], ab[1], ab[2] - ab[0], ab[3] - ab[1], None, forced_role=z["role"])
+                )
+                # Sparse Diagonal Illustration Corner Recovery (e.g. DMG p-75 sword over Table I.B!):
+                # When a wide illustration's rectangular bbox encloses disconnected text/table blocks
+                # tucked into an empty bottom corner beneath a diagonal contour, recover them cleanly!
+                if z["role"] == "illustration" and (ab[2] - ab[0]) > w * 0.55 and (ab[3] - ab[1]) >= 90:
+                    ax1, ay1, ax2, ay2 = ab
+                    sub_m = orig_body_mask[ay1:ay2, ax1:ax2]
+                    n_cc, lbls, st, _ = cv2.connectedComponentsWithStats(sub_m, connectivity=8)
+                    art_cc_mask = np.zeros_like(sub_m)
+                    min_ad = max(22, int(w * 0.028))
+                    for cid in range(1, n_cc):
+                        cx, cy, cw, ch, area = st[cid]
+                        if (cw >= min_ad and ch >= int(min_ad * 0.75) and area >= 180) or (
+                            ch >= int(min_ad * 1.45) and cw >= 14 and area >= 160
+                        ):
+                            art_cc_mask[cy : cy + ch, cx : cx + cw] |= (lbls[cy : cy + ch, cx : cx + cw] == cid).astype(np.uint8)
+                    art_fill = float(np.mean(art_cc_mask))
+                    if 0.01 < art_fill < 0.25:
+                        art_dil = cv2.dilate(art_cc_mask, np.ones((11, 15), np.uint8), iterations=1)
+                        non_art = ((sub_m > 0) & (art_dil == 0)).astype(np.uint8)
+                        # Check bottom-left and bottom-right half-columns for independent text/table clusters
+                        ah = ay2 - ay1
+                        mid_x = max(1, int(w * 0.50) - ax1)
+                        y_low = int(ah * 0.32)
+                        for qx1, qx2 in ((0, min(ax2 - ax1, mid_x)), (min(ax2 - ax1, mid_x), ax2 - ax1)):
+                            if qx2 - qx1 < 120:
+                                continue
+                            q_art = art_cc_mask[y_low:, qx1:qx2]
+                            q_txt = non_art[y_low:, qx1:qx2]
+                            if float(np.mean(q_art)) < 0.015 and int(np.sum(q_txt)) >= 450:
+                                # Split recovered corner text vertically by horizontal gaps
+                                hp = np.mean(q_txt, axis=1)
+                                in_b = False
+                                bs = 0
+                                sub_bands = []
+                                for ry in range(len(hp)):
+                                    if hp[ry] > 0.004 and not in_b:
+                                        in_b = True
+                                        bs = ry
+                                    elif hp[ry] <= 0.004 and in_b:
+                                        # Only close band if blank gap >= 7px
+                                        nxt_ink = next((k for k in range(ry, min(len(hp), ry + 7)) if hp[k] > 0.004), None)
+                                        if nxt_ink is None:
+                                            if ry - bs >= 8:
+                                                sub_bands.append((bs, ry))
+                                            in_b = False
+                                if in_b and len(hp) - bs >= 8:
+                                    sub_bands.append((bs, len(hp)))
+                                for by_s, by_e in sub_bands:
+                                    b_sub = q_txt[by_s:by_e, :]
+                                    xs_b = np.where(np.any(b_sub > 0, axis=0))[0]
+                                    if len(xs_b) < 20:
+                                        continue
+                                    rx1 = ax1 + qx1 + int(xs_b[0])
+                                    rx2 = ax1 + qx1 + int(xs_b[-1]) + 1
+                                    ry1 = ay1 + y_low + by_s
+                                    ry2 = ay1 + y_low + by_e
+                                    if (rx2 - rx1) >= 80 and (ry2 - ry1) >= 8:
+                                        zone_nodes.append(
+                                            make_leaf(rx1, ry1, rx2 - rx1, ry2 - ry1, None, forced_role=None)
+                                        )
+            else:
+                z_root = recurse(0, z["y1"], w, z["y2"] - z["y1"], 0, None)
+                if z_root:
+                    zone_nodes.append(z_root)
+
         leaves: list[dict[str, Any]] = []
 
         def flatten_reading_order(node: Optional[dict]):
@@ -1015,7 +1162,6 @@ class HybridLayoutEngine:
                 leaves.append(node)
                 return
             children = node.get("children", [])
-            # Deterministic reading order: h_group = top-to-bottom; v_group = left-to-right
             if node["type"] == "h_group":
                 children = sorted(children, key=lambda c: c["bbox"][1])
             else:
@@ -1023,7 +1169,19 @@ class HybridLayoutEngine:
             for c in children:
                 flatten_reading_order(c)
 
-        flatten_reading_order(root)
+        for zn in zone_nodes:
+            flatten_reading_order(zn)
+
+        # Strategies 3 & 4: Bottom-Up Small-Block Matrix Reconstitution + Intra-Block Column-Hole Classifier
+        ctx = LayoutContext(
+            body_mask=orig_body_mask,
+            body_gray=body_gray,
+            page_w=w,
+            page_h=h,
+            art_boxes=art_boxes,
+            shaded_table_boxes=shaded_table_boxes,
+        )
+        leaves = self.strategy_pipeline.post_process_leaves(leaves, ctx)
         return leaves, groups
 
     def _is_split_borderless_table(
@@ -1206,24 +1364,92 @@ class HybridLayoutEngine:
                     nxt.role = "caption"
                     nxt.relates_to = blk.id
 
-        # Link legend/footnotes immediately below a table
-        for i, blk in enumerate(blocks):
-            if blk.role != "table":
-                continue
-            bx1, by1, bx2, by2 = blk.work_bbox
-            if i + 1 < len(blocks):
-                nxt = blocks[i + 1]
-                nx1, ny1, nx2, ny2 = nxt.work_bbox
-                if nxt.role == "note_or_legend" and 0 <= (ny1 - by2) <= 35:
-                    nxt.role = "footnote"
-                    nxt.relates_to = blk.id
-            # Link title immediately above a table
-            if i - 1 >= 0:
-                prv = blocks[i - 1]
-                px1, py1, px2, py2 = prv.work_bbox
-                if prv.role == "header" and 0 <= (by1 - py2) <= 35 and min(bx2, px2) > max(bx1, px1):
-                    prv.meta["is_table_title"] = True
-                    blk.relates_to = prv.id
+        # Link Table Titles (`header` directly above) AND Table Notes (`note_or_legend` directly below)
+        # using spatial X-overlap + Y-gap (works accurately even on 2-column multi-table pages like DMG p-75!).
+        tables = [b for b in blocks if b.role == "table"]
+
+        def _x_overlap_ratio(a: list[int], b: list[int]) -> float:
+            ov = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+            return ov / float(max(1, min(a[2] - a[0], b[2] - b[0])))
+
+        # Pass 1: Link Table Titles (header directly above a table)
+        for tbl in tables:
+            tx1, ty1, tx2, ty2 = tbl.work_bbox
+            best_title = None
+            best_gap = 42
+            for cand in blocks:
+                if cand.id == tbl.id or cand.role not in ("header", "paragraph"):
+                    continue
+                cx1, cy1, cx2, cy2 = cand.work_bbox
+                ch = cy2 - cy1
+                gap_above = ty1 - cy2
+                if -4 <= gap_above <= best_gap and ch <= 40 and _x_overlap_ratio(tbl.work_bbox, cand.work_bbox) >= 0.35:
+                    # Only treat a `paragraph` as a title if it is already `header` or compact 1-2 lines
+                    if cand.role == "header" or ch <= 26:
+                        # Ensure it isn't actually a note belonging to an even closer table immediately ABOVE cand
+                        closer_to_above_tbl = any(
+                            other.id != tbl.id
+                            and 0 <= (cy1 - other.work_bbox[3]) < gap_above
+                            and _x_overlap_ratio(other.work_bbox, cand.work_bbox) >= 0.35
+                            for other in tables
+                        )
+                        if not closer_to_above_tbl:
+                            best_gap = gap_above
+                            best_title = cand
+            if best_title is not None:
+                best_title.role = "header"
+                best_title.meta["is_table_title"] = True
+                best_title.relates_to = tbl.id
+                tbl.relates_to = best_title.id
+
+        # Pass 2: Link Table Notes / Legends directly below a table (and fix short notes misclassified as `header`!)
+        for tbl in tables:
+            tx1, ty1, tx2, ty2 = tbl.work_bbox
+            cur_bottom = ty2
+            # Allow chaining tightly stacked note lines directly below a table (max 6 consecutive notes)
+            for _chain in range(6):
+                best_note = None
+                best_gap = 36 if _chain == 0 else 20
+                for cand in blocks:
+                    if cand.id == tbl.id or cand.role in ("table", "illustration", "diagram", "map", "caption"):
+                        continue
+                    if cand.meta.get("is_table_title"):
+                        continue
+                    if cand.relates_to == tbl.id:
+                        continue
+                    cx1, cy1, cx2, cy2 = cand.work_bbox
+                    ch = cy2 - cy1
+                    gap_below = cy1 - cur_bottom
+                    if not (-4 <= gap_below <= best_gap):
+                        continue
+                    if _x_overlap_ratio(tbl.work_bbox, cand.work_bbox) < 0.35:
+                        continue
+                    # Do NOT steal a header that is closer to a NEXT table right below it!
+                    closer_to_next_tbl = any(
+                        other.id != tbl.id
+                        and -4 <= (other.work_bbox[1] - cy2) <= 28
+                        and (other.work_bbox[1] - cy2) <= gap_below
+                        and _x_overlap_ratio(other.work_bbox, cand.work_bbox) >= 0.35
+                        for other in tables
+                    )
+                    if closer_to_next_tbl:
+                        continue
+                    # Accept existing note/footnote/list, OR short header misclassified below table (e.g. `Missiles: -5...`),
+                    # OR compact low-density note paragraph directly below table!
+                    is_note_like = (
+                        cand.role in ("note_or_legend", "footnote", "list")
+                        or (cand.role == "header" and ch <= 46)
+                        or (cand.role == "paragraph" and ch <= 46 and cand.density_pct < 20.0)
+                    )
+                    if is_note_like:
+                        best_gap = gap_below
+                        best_note = cand
+                if best_note is None:
+                    break
+                if best_note.role != "list":
+                    best_note.role = "note_or_legend"
+                best_note.relates_to = tbl.id
+                cur_bottom = best_note.work_bbox[3]
 
     # ------------------------------------------------------------------
     # Utilities
@@ -1325,6 +1551,7 @@ def render_overlay(
     # Role BGR colors
     COLORS = {
         "paragraph": (246, 130, 59),        # Blue
+        "list": (238, 211, 34),             # Bright Cyan
         "header": (247, 85, 168),           # Purple
         "table": (11, 158, 245),            # Amber/Orange
         "illustration": (129, 185, 16),     # Emerald Green

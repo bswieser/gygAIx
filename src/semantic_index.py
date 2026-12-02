@@ -334,13 +334,20 @@ def build_semantic_chunks(
                 }
                 continue
 
-            # Caption / Footnote attaches to its parent table/illustration node if already created
-            if role in ("caption", "footnote") and blk.get("relates_to") in block_to_node:
+            # Caption / Footnote / Table Note / Table Footnote List attaches to its parent table/illustration node!
+            if role in ("caption", "footnote", "note_or_legend", "list") and blk.get("relates_to") in block_to_node:
                 parent_nid = block_to_node[blk["relates_to"]]
+                lbl = "Table Notes" if role in ("note_or_legend", "list") else role.title()
                 for n in reversed(nodes):
                     if n["id"] == parent_nid:
-                        n["content_markdown"] += f"\n\n> **{role.title()}:** {content}"
+                        if role == "list":
+                            n["content_markdown"] += f"\n\n**{lbl}:**\n{content}"
+                        else:
+                            n["content_markdown"] += f"\n\n> **{lbl}:** {content}"
                         n["source_blocks"].append(blk["id"])
+                        sd = dict(n.get("structured_data") or {})
+                        sd.setdefault("linked_notes", []).append({"block_id": blk["id"], "role": role, "text": content})
+                        n["structured_data"] = sd
                         break
                 block_to_node[blk["id"]] = parent_nid
                 continue

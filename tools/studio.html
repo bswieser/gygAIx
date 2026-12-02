@@ -284,11 +284,13 @@
     <label style="font-size:11px;display:inline-flex;align-items:center;gap:3px;color:var(--muted);" title="Run fast text-only Markdown normalization after decoding each page">
       <input type="checkbox" id="chkAutoPolish"> Auto-Polish
     </label>
-    <button id="btnLayoutSweep" title="Run fast geometry layout sweep on selected range or whole book">Layout Sweep</button>
+    <button id="btnLayoutSweep" title="Run fast geometry layout sweep on missing pages only (non-destructive: skips all pages that already have a saved layout)">Layout Sweep</button>
+    <button id="btnRefreshLayouts" title="Re-run upgraded layout &amp; table strategies on UNEDITED pages only (strictly skips Verified, human-edited OCR, and human-edited layouts)">Refresh Unedited</button>
     <button id="btnDecodeRange" class="primary" title="Decode range with Ollama BookCursor">Decode Range</button>
     <button id="btnAutoRun" class="ok" title="Auto-run full book sequentially (resumable)">Auto-Run Book</button>
     <button id="btnStopJob" class="danger" disabled>Stop</button>
     <button id="btnQaSweep" title="Run Agent 1 Gatekeeper + Agent 2 Auto-Healer + Clear Infra Flags (Shift+Click to include GPU VLM + Rationalizer)">QA Auto-Heal</button>
+    <button id="btnIftttRules" onclick="openIftttModal()" title="View, mine, backtest &amp; manage learned IFTTT validation rules from your manual edits">IFTTT Rules</button>
     <button id="btnRebuild" class="warn" title="Assemble book.md and rebuild 768-d semantic vector index">Rebuild Index</button>
   </div>
 </header>
@@ -607,9 +609,129 @@
   </div>
 </div>
 
+<div class="modal-backdrop" id="iftttModal">
+  <div class="modal-card wide" style="width:980px;max-height:90vh;overflow:auto;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border-bottom:1px solid var(--border);padding-bottom:8px;">
+      <div>
+        <div style="font-size:15px;font-weight:700;color:#fff;">Learned Validation Rules (IFTTT) <span id="iftttBookLbl" style="font-family:Consolas,monospace;color:#38bdf8;font-size:12px;"></span></div>
+        <div id="iftttTelemetryLbl" style="font-size:11px;color:var(--muted);">Loading edit telemetry &amp; verified-page backtests...</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button onclick="refreshIftttModal()" style="font-size:11px;">Refresh &amp; Backtest</button>
+        <button onclick="closeIftttModal()">Close</button>
+      </div>
+    </div>
+
+    <!-- 1. Auto-Mined Suggestions -->
+    <div style="margin-top:12px;">
+      <div class="pane-title" style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;">
+        <span>Auto-Mined Suggestions (From Recurring Manual Edits)</span>
+        <span style="font-size:10px;color:var(--muted);font-weight:400;">Every Save Layout logs diffs to corrections.jsonl</span>
+      </div>
+      <div id="iftttSuggestionsBox" style="display:flex;flex-direction:column;gap:7px;"></div>
+    </div>
+
+    <!-- 2. Active IFTTT Rules -->
+    <div style="margin-top:14px;border-top:1px solid var(--border);padding-top:10px;">
+      <div class="pane-title" style="margin-bottom:6px;">Saved IFTTT Rules (Evaluated by Rationalizer &amp; QA Auto-Healer)</div>
+      <div id="iftttActiveList" style="display:flex;flex-direction:column;gap:7px;"></div>
+    </div>
+
+    <!-- 3. Quick Rule Builder -->
+    <div style="margin-top:14px;border-top:1px solid var(--border);padding-top:10px;">
+      <div class="pane-title" style="margin-bottom:6px;">Create / Test Custom IFTTT Rule</div>
+      <div style="display:grid;grid-template-columns:repeat(4, minmax(0, 1fr));gap:8px;font-size:11px;background:#0b1220;padding:10px;border:1px solid var(--border);border-radius:7px;">
+        <label style="display:flex;flex-direction:column;gap:3px;grid-column:span 2;">Rule Name
+          <input type="text" id="iftttName" placeholder="e.g. Retag pipe-tables tagged as paragraph">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;">Scope
+          <select id="iftttScope">
+            <option value="book">Current Book Only</option>
+            <option value="global">Global (All Books)</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;">Mode
+          <select id="iftttMode">
+            <option value="propose">propose (Rationalizer)</option>
+            <option value="auto_apply">auto_apply (QA Healer)</option>
+          </select>
+        </label>
+
+        <label style="display:flex;flex-direction:column;gap:3px;">IF Role
+          <select id="iftttIfRole">
+            <option value="paragraph">paragraph</option>
+            <option value="list">list</option>
+            <option value="table">table</option>
+            <option value="header">header</option>
+            <option value="running_header">running_header</option>
+            <option value="caption">caption</option>
+            <option value="footnote">footnote</option>
+            <option value="illustration">illustration</option>
+            <option value="diagram">diagram</option>
+            <option value="map">map</option>
+            <option value="page_number">page_number</option>
+            <option value="noise">noise</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;">IF Has Pipes (|)
+          <select id="iftttIfPipes">
+            <option value="">(any)</option>
+            <option value="true">true</option>
+            <option value="false">false</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;">IF Dice Rows &gt;=
+          <input type="number" id="iftttIfDice" min="0" placeholder="optional e.g. 2">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;">IF Touches Margin
+          <select id="iftttIfMargin">
+            <option value="">(any)</option>
+            <option value="true">true</option>
+            <option value="false">false</option>
+          </select>
+        </label>
+
+        <label style="display:flex;flex-direction:column;gap:3px;grid-column:span 2;">IF Regex Match (optional, case-insensitive)
+          <input type="text" id="iftttIfRegex" placeholder="e.g. ^TABLE\s+[IVX]+">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;">THEN Op
+          <select id="iftttThenOp" onchange="onIftttThenOpChange()">
+            <option value="retag">retag</option>
+            <option value="delete">delete</option>
+            <option value="reocr">reocr</option>
+            <option value="flag">flag</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;" id="iftttNewRoleWrap">THEN New Role
+          <select id="iftttThenRole">
+            <option value="table">table</option>
+            <option value="list">list</option>
+            <option value="paragraph">paragraph</option>
+            <option value="header">header</option>
+            <option value="caption">caption</option>
+            <option value="footnote">footnote</option>
+            <option value="running_header">running_header</option>
+            <option value="illustration">illustration</option>
+            <option value="diagram">diagram</option>
+            <option value="map">map</option>
+            <option value="noise">noise</option>
+          </select>
+        </label>
+
+        <div style="grid-column:1 / -1;display:flex;gap:8px;align-items:center;margin-top:2px;">
+          <button onclick="dryRunDraftIftttRule()">Dry-Run Backtest</button>
+          <button class="primary" onclick="saveDraftIftttRule()">Save Rule</button>
+          <span id="iftttBuilderBacktest" style="font-size:11px;color:var(--muted);"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 const ROLE_COLORS = {
   paragraph: "#3b82f6",
+  list: "#22d3ee",
   header: "#a855f7",
   table: "#f59e0b",
   illustration: "#10b981",
@@ -622,7 +744,7 @@ const ROLE_COLORS = {
   page_number: "#64748b",
   noise: "#ef4444"
 };
-const ALL_ROLES = ["paragraph","header","table","illustration","diagram","map","caption","footnote","note_or_legend","running_header","page_number","noise"];
+const ALL_ROLES = ["paragraph","list","header","table","illustration","diagram","map","caption","footnote","note_or_legend","running_header","page_number","noise"];
 
 let state = {
   books: [],
@@ -1640,7 +1762,7 @@ function isBlockNeedingReocr(lb, db) {
   if ((db.orientation_deg || 0) !== (lb.orientation_deg || 0)) return true;
   const c = (db.content || "").trim();
   if (["illustration", "diagram", "map"].includes(lb.role) && (!db.asset_path || !c.includes("assets/"))) return true;
-  if (["paragraph", "header", "caption", "footnote", "note_or_legend"].includes(lb.role) && c.startsWith("![") && c.includes("assets/")) return true;
+  if (["paragraph", "list", "header", "caption", "footnote", "note_or_legend"].includes(lb.role) && c.startsWith("![") && c.includes("assets/")) return true;
   if (lb.role === "table" && !c.includes("|")) return true;
   return false;
 }
@@ -1830,15 +1952,23 @@ function simpleMarkdownToHtml(md, bookId) {
       html += `<figure><img src="/api/books/${bookId}/assets/${imgM[2]}?t=${Date.now()}" alt="${esc(imgM[1])}"><figcaption style="font-size:11px;color:#9ca3af;">${esc(imgM[1])}</figcaption></figure>`;
       continue;
     }
-    // Preserve visual hierarchy for Markdown nested lists (`- `, `  - `, `    - `) and indented dashes (`— `)
+    // Preserve visual hierarchy for Markdown nested unordered (`- `, `  - `, `    - `) AND ordered (`1. `, `  a. `) lists (levels 1-3+)
     const listM = raw.match(/^(\s*)([-*•]|—|–)\s+(.+)$/);
     if (listM) {
       const sp = listM[1].length;
       const isEmDash = listM[2] === "—" || listM[2] === "–";
-      const depth = Math.min(4, Math.floor(sp / 2) + (isEmDash && sp === 0 ? 1 : 0));
+      const depth = Math.min(3, Math.floor(sp / 2) + (isEmDash && sp === 0 ? 1 : 0));
       const padPx = depth * 18;
       const bullet = depth === 0 ? "&bull;" : (isEmDash ? "&mdash;" : "&#8627;");
-      html += `<div style="margin:2px 0 3px ${padPx}px;padding-left:6px;border-left:${depth > 0 ? "2px solid #1f2937" : "none"};"><span style="color:#818cf8;margin-right:6px;">${bullet}</span>${inlineMd(listM[3])}</div>`;
+      html += `<div style="margin:2px 0 3px ${padPx}px;padding-left:6px;border-left:${depth > 0 ? "2px solid #1f2937" : "none"};"><span style="color:#22d3ee;margin-right:6px;">${bullet}</span>${inlineMd(listM[3])}</div>`;
+      continue;
+    }
+    const ordM = raw.match(/^(\s*)((?:\d{1,3}|[a-zA-Z]|[ivxIVX]{1,4})[.)])\s+(.+)$/);
+    if (ordM) {
+      const sp = ordM[1].length;
+      const depth = Math.min(3, Math.floor(sp / 2));
+      const padPx = depth * 18;
+      html += `<div style="margin:2px 0 3px ${padPx}px;padding-left:6px;border-left:${depth > 0 ? "2px solid #1f2937" : "none"};"><span style="color:#38bdf8;font-weight:700;margin-right:6px;">${esc(ordM[2])}</span>${inlineMd(ordM[3])}</div>`;
       continue;
     }
     if (leadSpaces >= 2) {
@@ -2277,6 +2407,15 @@ document.getElementById("btnPreRead").onclick = async () => {
 document.getElementById("btnQaSweep").onclick = async (ev) => {
   if (!state.bookId) return;
   const gpuMode = !!ev.shiftKey;
+  const modeDesc = gpuMode
+    ? "GPU Mode (Shift+Click): clears false outage flags, applies zero-LLM repairs + auto_apply IFTTT rules, re-OCRs defective blocks via GPU VLM, and runs Agent 3 Rationalizer on unresolved flagged pages."
+    : "Fast CPU Mode (0 GPU cost): clears false outage flags, runs Agent 1 Gatekeeper + Agent 2 mechanical repairs + auto_apply IFTTT rules, and marks clean pages auto_verified.";
+  const ok = confirm(
+    `Run QA Auto-Heal sweep across decoded pages of "${state.bookId}"?\n\n` +
+    `${modeDesc}\n\n` +
+    `Safety: Pages marked Verified, human-edited OCR, or human-edited layout are NEVER modified, and pre-heal undo snapshots are saved to qa_backups/.`
+  );
+  if (!ok) return;
   const btn = document.getElementById("btnQaSweep");
   const orig = btn.textContent;
   btn.textContent = gpuMode ? "QA GPU..." : "QA Healing...";
@@ -2361,8 +2500,13 @@ document.getElementById("btnDeleteSelected").onclick = deleteSelectedBlock;
 document.getElementById("btnSaveLayoutTop").onclick = saveLayoutEdits;
 
 document.getElementById("btnRotToggle").onclick = async () => {
-  const cur = state.pageData?.layout?.page_metadata?.body_rotation_deg || 0;
+  const meta = state.pageData?.layout?.page_metadata || {};
+  const cur = meta.body_rotation_deg || 0;
   const nextRot = cur === 90 ? 0 : 90;
+  const warn = (meta.human_edited_layout || state.pageData?.review?.status === "verified")
+    ? "\n\nWARNING: This page has manual layout edits or is marked Verified — toggling rotation will re-detect and replace its layout boxes!"
+    : "\n\nThis will re-run layout detection on this page with the new rotation.";
+  if (!confirm(`Rotate p-${state.currentPage} layout from ${cur}° to ${nextRot}°?${warn}`)) return;
   await api(`/api/books/${state.bookId}/page/${state.currentPage}/layout`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2373,6 +2517,12 @@ document.getElementById("btnRotToggle").onclick = async () => {
 };
 
 document.getElementById("btnRerunLayout").onclick = async () => {
+  const meta = state.pageData?.layout?.page_metadata || {};
+  const isManual = !!meta.human_edited_layout || state.pageData?.review?.status === "verified";
+  const msg = isManual
+    ? `WARNING: p-${state.currentPage} has MANUAL layout edits or is marked Verified!\n\nRe-running auto-layout will OVERWRITE all manual boxes and reading order on this page. Continue?`
+    : `Re-run automatic layout detection on p-${state.currentPage}? Any unsaved box changes on this page will be replaced.`;
+  if (!confirm(msg)) return;
   await api(`/api/books/${state.bookId}/page/${state.currentPage}/layout`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2385,7 +2535,16 @@ document.getElementById("reviewStatusSelect").onchange = (e) => setReviewStatusQ
 document.getElementById("btnQuickVerify").onclick = () => setReviewStatusQuick("verified");
 
 document.getElementById("btnDecodeChanged").onclick = () => enqueueDecode(null, true);
-document.getElementById("btnDecodePage").onclick = () => enqueueDecode(null, false);
+document.getElementById("btnDecodePage").onclick = () => {
+  if (state.pageData?.decoded) {
+    const isProtected = !!state.pageData?.decoded?.human_edited || state.pageData?.review?.status === "verified";
+    const msg = isProtected
+      ? `WARNING: p-${state.currentPage} is Verified or has manual text edits!\n\n"Decode Page (Full)" will OVERWRITE all decoded text on this page. Use "Decode Changed" to only OCR edited boxes, or click OK to overwrite.`
+      : `Re-OCR ALL blocks on p-${state.currentPage} from scratch? (Use "Decode Changed" to only OCR new/modified boxes.)`;
+    if (!confirm(msg)) return;
+  }
+  enqueueDecode(null, false);
+};
 document.getElementById("btnRationalizePage").onclick = runRationalizePage;
 
 document.getElementById("btnPolishPage").onclick = async () => {
@@ -2420,6 +2579,7 @@ document.getElementById("btnPolishPage").onclick = async () => {
 
 document.getElementById("btnRevertPolish").onclick = async () => {
   if (!state.bookId || !state.currentPage) return;
+  if (!confirm(`Discard the polished Markdown overlay on p-${state.currentPage} and revert to raw block Markdown?`)) return;
   const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/polish`, { method: "DELETE" });
   state.pageData.decoded = res.decoded;
   state.pageData.markdown = res.markdown;
@@ -2463,6 +2623,12 @@ async function startBatch(mode) {
   const rangeTxt = document.getElementById("rangeInput").value.trim();
   const forceVal = !!document.getElementById("chkForceRange")?.checked;
   const autoPolishVal = !!document.getElementById("chkAutoPolish")?.checked;
+  if (mode === "decode_range" && forceVal) {
+    const scopeLbl = rangeTxt ? `pages "${rangeTxt}"` : `ALL pages of "${state.bookId}"`;
+    if (!confirm(`FORCE is checked!\n\nDecode Range will OVERWRITE existing decoded OCR (including human-edited pages) on ${scopeLbl}. Continue?`)) {
+      return;
+    }
+  }
   const payload = {
     book_id: state.bookId,
     mode,
@@ -2481,6 +2647,25 @@ async function startBatch(mode) {
 }
 
 document.getElementById("btnLayoutSweep").onclick = () => startBatch("layout_only");
+document.getElementById("btnRefreshLayouts").onclick = async () => {
+  if (!state.bookId) return;
+  const rangeTxt = document.getElementById("rangeInput").value.trim();
+  try {
+    const q = rangeTxt ? `?pages=${encodeURIComponent(rangeTxt)}` : "";
+    const prev = await api(`/api/books/${state.bookId}/refresh-unedited-preview${q}`);
+    const scopeLbl = rangeTxt ? `pages "${rangeTxt}"` : `ALL pages of "${state.bookId}"`;
+    const ok = confirm(
+      `Refresh unedited layouts for ${scopeLbl}?\n\n` +
+      `- Will re-run upgraded Table & Layout Strategies on: ${prev.refreshable_count} unedited page(s)\n` +
+      `- Strictly PROTECTED (will NOT be touched): ${prev.protected_count} verified / human-edited page(s)\n\n` +
+      `Continue?`
+    );
+    if (!ok) return;
+    await startBatch("refresh_unedited_layouts");
+  } catch (e) {
+    alert("Refresh Unedited Layouts failed: " + e.message);
+  }
+};
 document.getElementById("btnDecodeRange").onclick = () => startBatch("decode_range");
 document.getElementById("btnAutoRun").onclick = () => startBatch("autorun");
 document.getElementById("btnStopJob").onclick = () => api("/api/jobs/stop", { method: "POST" });
@@ -2963,6 +3148,218 @@ function cropBlockThumbnailUrl(bbox) {
   octx.fillRect(0, 0, oc.width, oc.height);
   octx.drawImage(state.pageImg, x, y, w, h, 0, 0, oc.width, oc.height);
   try { return oc.toDataURL("image/jpeg", 0.82); } catch (_) { return ""; }
+}
+
+// ============================================================
+// Learned Validation Rules (IFTTT) Modal
+// ============================================================
+const iftttState = { rules: [], suggestions: [], correctionsCount: 0 };
+
+async function openIftttModal() {
+  document.getElementById("iftttBookLbl").textContent = state.bookId ? `(${state.bookId})` : "(global)";
+  document.getElementById("iftttModal").classList.add("open");
+  onIftttThenOpChange();
+  await refreshIftttModal();
+}
+
+function closeIftttModal() {
+  document.getElementById("iftttModal").classList.remove("open");
+}
+
+function onIftttThenOpChange() {
+  const op = document.getElementById("iftttThenOp")?.value || "retag";
+  const wrap = document.getElementById("iftttNewRoleWrap");
+  if (wrap) wrap.style.display = op === "retag" ? "flex" : "none";
+}
+
+function formatIftttConds(conds) {
+  return Object.entries(conds || {})
+    .map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`)
+    .join(" AND ");
+}
+
+function formatIftttThen(thenObj) {
+  if (!thenObj) return "";
+  return thenObj.op === "retag" ? `retag -> ${thenObj.new_role}` : String(thenObj.op || "");
+}
+
+function renderIftttBacktestBadge(bt) {
+  if (!bt) return `<span style="font-size:10px;color:var(--muted);">not backtested</span>`;
+  const vc = bt.verified_conflicts_count || 0;
+  const um = bt.unreviewed_matches_count || 0;
+  const scanned = bt.pages_scanned || 0;
+  const conflictHtml = vc === 0
+    ? `<span style="background:#052e16;color:#6ee7b7;border:1px solid #059669;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:700;">0 verified conflicts</span>`
+    : `<span style="background:#451a03;color:#fcd34d;border:1px solid #d97706;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:700;" title="${esc((bt.verified_conflicts || []).map(c => c.page_id + ': ' + c.sample).join('\n'))}">${vc} verified conflict${vc === 1 ? '' : 's'}</span>`;
+  const matchHtml = `<span style="background:#0c1b33;color:#7dd3fc;border:1px solid #1d4ed8;padding:1px 6px;border-radius:4px;font-size:10px;" title="${esc((bt.unreviewed_matches || []).map(m => m.page_id + ': ' + m.sample).join('\n'))}">${um} unreviewed match${um === 1 ? '' : 'es'} / ${scanned}p</span>`;
+  return `${conflictHtml} ${matchHtml}`;
+}
+
+async function refreshIftttModal() {
+  const lbl = document.getElementById("iftttTelemetryLbl");
+  const sugBox = document.getElementById("iftttSuggestionsBox");
+  const actBox = document.getElementById("iftttActiveList");
+  lbl.textContent = "Loading telemetry & running verified-page backtests...";
+  try {
+    const q = state.bookId ? `?book_id=${encodeURIComponent(state.bookId)}` : "";
+    const res = await api(`/api/ifttt/rules${q}`);
+    iftttState.rules = res.rules || [];
+    iftttState.suggestions = res.suggestions || [];
+    iftttState.correctionsCount = res.corrections_count || 0;
+
+    lbl.textContent = state.bookId
+      ? `${iftttState.correctionsCount} manual edit event(s) logged on ${state.bookId} | ${iftttState.suggestions.length} mined suggestion(s) | ${iftttState.rules.length} saved rule(s).`
+      : `${iftttState.rules.length} saved global rule(s). Select a book to mine & backtest.`;
+
+    if (!iftttState.suggestions.length) {
+      sugBox.innerHTML = `<div style="font-size:11px;color:var(--muted);padding:8px;background:#0b1220;border:1px dashed var(--border);border-radius:6px;">No recurring edit patterns mined yet (make 2+ similar manual retags or deletes and Save Layout, or build a custom rule below).</div>`;
+    } else {
+      sugBox.innerHTML = iftttState.suggestions.map((s, idx) => `
+        <div style="background:#0b1220;border:1px solid #1e3a5f;border-radius:6px;padding:8px 10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div style="flex:1;min-width:260px;">
+            <div style="font-size:12px;font-weight:700;color:#e2e8f0;">
+              ${esc(s.name)}
+              <span style="font-size:10px;font-weight:600;color:#a5b4fc;margin-left:6px;">seen ${s.support_count}x (${esc((s.example_pages || []).join(", "))})</span>
+            </div>
+            <div style="font-family:Consolas,monospace;font-size:11px;color:#93c5fd;margin-top:3px;">
+              IF ${esc(formatIftttConds(s.if))} &rarr; THEN ${esc(formatIftttThen(s.then))}
+            </div>
+            <div style="margin-top:5px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              ${renderIftttBacktestBadge(s.backtest)}
+            </div>
+          </div>
+          <div style="display:flex;gap:5px;align-items:center;">
+            <button style="font-size:11px;" onclick="saveMinedIftttRule(${idx}, 'propose')">Save (Propose)</button>
+            <button class="ok" style="font-size:11px;" onclick="saveMinedIftttRule(${idx}, 'auto_apply')">Save (Auto-Apply)</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    if (!iftttState.rules.length) {
+      actBox.innerHTML = `<div style="font-size:11px;color:var(--muted);padding:8px;background:#0b1220;border:1px dashed var(--border);border-radius:6px;">No saved IFTTT rules yet.</div>`;
+    } else {
+      actBox.innerHTML = iftttState.rules.map(r => `
+        <div style="background:#0b1220;border:1px solid var(--border);border-radius:6px;padding:8px 10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div style="flex:1;min-width:260px;">
+            <div style="font-size:12px;font-weight:700;color:#f8fafc;">
+              ${esc(r.name)}
+              <span style="font-size:10px;color:#94a3b8;font-weight:500;margin-left:6px;">scope: ${esc(r.scope || 'global')}</span>
+            </div>
+            <div style="font-family:Consolas,monospace;font-size:11px;color:#cbd5e1;margin-top:3px;">
+              IF ${esc(formatIftttConds(r.if))} &rarr; THEN ${esc(formatIftttThen(r.then))}
+            </div>
+            <div style="margin-top:5px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              ${renderIftttBacktestBadge(r.backtest)}
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <select style="font-size:11px;" onchange="updateIftttRuleMode('${esc(r.id)}', this.value)">
+              <option value="propose" ${r.mode === 'propose' ? 'selected' : ''}>propose</option>
+              <option value="auto_apply" ${r.mode === 'auto_apply' ? 'selected' : ''}>auto_apply</option>
+              <option value="disabled" ${r.mode === 'disabled' ? 'selected' : ''}>disabled</option>
+            </select>
+            <button class="danger" style="font-size:11px;padding:3px 7px;" onclick="deleteIftttRuleById('${esc(r.id)}')">Delete</button>
+          </div>
+        </div>
+      `).join("");
+    }
+  } catch (e) {
+    lbl.textContent = "Error loading IFTTT rules: " + e.message;
+  }
+}
+
+async function saveMinedIftttRule(idx, mode) {
+  const cand = iftttState.suggestions[idx];
+  if (!cand) return;
+  const vc = cand.backtest?.verified_conflicts_count || 0;
+  if (mode === "auto_apply" && vc > 0) {
+    if (!confirm(`This rule conflicts with ${vc} human-verified page(s). Save as auto_apply anyway? (Verified pages stay locked, but unreviewed pages may match loosely.)`)) {
+      return;
+    }
+  }
+  const payload = {
+    book_id: state.bookId,
+    rule: { id: cand.id, name: cand.name, scope: cand.scope || state.bookId || "global", mode, if: cand.if, then: cand.then },
+  };
+  await api("/api/ifttt/rules", { method: "POST", body: JSON.stringify(payload) });
+  await refreshIftttModal();
+}
+
+async function updateIftttRuleMode(ruleId, newMode) {
+  const existing = iftttState.rules.find(r => r.id === ruleId);
+  if (!existing) return;
+  const payload = {
+    book_id: state.bookId,
+    rule: { id: existing.id, name: existing.name, scope: existing.scope, mode: newMode, if: existing.if, then: existing.then },
+  };
+  await api("/api/ifttt/rules", { method: "POST", body: JSON.stringify(payload) });
+  await refreshIftttModal();
+}
+
+async function deleteIftttRuleById(ruleId) {
+  if (!confirm(`Delete IFTTT rule '${ruleId}'?`)) return;
+  await api(`/api/ifttt/rules/${encodeURIComponent(ruleId)}`, { method: "DELETE" });
+  await refreshIftttModal();
+}
+
+function buildDraftIftttRule() {
+  const conds = { role: document.getElementById("iftttIfRole").value };
+  const pipes = document.getElementById("iftttIfPipes").value;
+  if (pipes === "true") conds.has_pipes = true;
+  if (pipes === "false") conds.has_pipes = false;
+  const diceVal = document.getElementById("iftttIfDice").value.trim();
+  if (diceVal !== "") conds.dice_rows_gte = Math.max(0, parseInt(diceVal, 10) || 0);
+  const margin = document.getElementById("iftttIfMargin").value;
+  if (margin === "true") conds.touches_margin = true;
+  if (margin === "false") conds.touches_margin = false;
+  const regex = document.getElementById("iftttIfRegex").value.trim();
+  if (regex) conds.regex_match = regex;
+
+  const op = document.getElementById("iftttThenOp").value;
+  const thenObj = { op };
+  if (op === "retag") thenObj.new_role = document.getElementById("iftttThenRole").value;
+  const scopeSel = document.getElementById("iftttScope").value;
+  const scope = scopeSel === "global" ? "global" : (state.bookId || "global");
+  const mode = document.getElementById("iftttMode").value;
+  const name = document.getElementById("iftttName").value.trim()
+    || `${op === "retag" ? "Retag " + conds.role + " -> " + thenObj.new_role : op + " " + conds.role}`;
+  return { name, scope, mode, if: conds, then: thenObj };
+}
+
+async function dryRunDraftIftttRule() {
+  const out = document.getElementById("iftttBuilderBacktest");
+  if (!state.bookId) {
+    out.textContent = "Select a book first to backtest.";
+    return;
+  }
+  const draft = buildDraftIftttRule();
+  out.textContent = "Running backtest...";
+  try {
+    const res = await api("/api/ifttt/backtest", {
+      method: "POST",
+      body: JSON.stringify({ book_id: state.bookId, rule: draft }),
+    });
+    out.innerHTML = renderIftttBacktestBadge(res.backtest);
+  } catch (e) {
+    out.innerHTML = `<span style="color:#f87171;">${esc(e.message)}</span>`;
+  }
+}
+
+async function saveDraftIftttRule() {
+  const out = document.getElementById("iftttBuilderBacktest");
+  const draft = buildDraftIftttRule();
+  try {
+    const res = await api("/api/ifttt/rules", {
+      method: "POST",
+      body: JSON.stringify({ book_id: state.bookId, rule: draft }),
+    });
+    document.getElementById("iftttName").value = "";
+    out.innerHTML = res.backtest ? `Saved! ${renderIftttBacktestBadge(res.backtest)}` : "Saved!";
+    await refreshIftttModal();
+  } catch (e) {
+    out.innerHTML = `<span style="color:#f87171;">${esc(e.message)}</span>`;
+  }
 }
 
 init();

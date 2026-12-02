@@ -37,6 +37,15 @@ from src.book_summarizer import (
     build_summary_graph_nodes_and_edges,
     summarize_book_package,
 )
+from src.ifttt_rules import (
+    backtest_rule,
+    delete_ifttt_rule,
+    load_corrections,
+    load_ifttt_rules,
+    mine_candidate_rules,
+    record_layout_corrections,
+    upsert_ifttt_rule,
+)
 from src.image_recreator import (
     DEFAULT_IMAGE_MODEL,
     STYLE_MOD_PRESETS,
@@ -66,6 +75,7 @@ READER_HTML = ROOT / "tools" / "reader.html"
 GRAPH_2D_HTML = ROOT / "tools" / "graph_2d.html"
 GRAPH_3D_HTML = ROOT / "tools" / "graph_3d.html"
 KB_PATH = KNOWLEDGE_DIR / "dnd_rules.db"
+IFTTT_RULES_PATH = KNOWLEDGE_DIR / "ifttt_rules.json"
 DEFAULT_VLM_URL = "http://192.168.0.9:11434"
 DEFAULT_OLLAMA_URL = DEFAULT_VLM_URL  # Backward-compatible alias
 
@@ -1171,18 +1181,19 @@ def _block_role_content_mismatch(role: str, prev: Optional[dict[str, Any]]) -> b
         return True
     if role in ("illustration", "diagram", "map"):
         return (not prev.get("asset_path")) or ("assets/" not in content)
-    if role in ("paragraph", "header", "caption", "footnote", "note_or_legend"):
+    if role in ("paragraph", "list", "header", "caption", "footnote", "note_or_legend"):
         return content.startswith("![") and "assets/" in content
     if role == "table":
         return "|" not in content
     return False
 
 
-def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest):
+def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest, record_telemetry: bool = True):
     dirs = get_book_dirs(book_id)
     pid = f"p-{pnum}"
     lpath = dirs["layouts"] / f"layout_{pid}.json"
     layout = ensure_page_layout(book_id, pnum, force=False)
+    old_layout_snap = json.loads(json.dumps(layout)) if record_telemetry else None
 
     meta = layout["page_metadata"]
     sx_hi = meta["highres_width"] / float(max(1, meta["source_width"]))
@@ -1238,8 +1249,16 @@ def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest):
     # Keep decoded JSON roles/order/printed_page synchronized & mark ONLY new/modified blocks as `needs_reocr`
     dpath = dirs["decoded"] / f"decoded_{pid}.json"
     decoded = None
+    decoded_pre_snap = None
     if dpath.exists():
         decoded = json.loads(dpath.read_text(encoding="utf-8"))
+        decoded_pre_snap = decoded
+    if record_telemetry and old_layout_snap is not None:
+        try:
+            record_layout_corrections(dirs["root"], book_id, pnum, old_layout_snap, layout, decoded=decoded_pre_snap)
+        except Exception:
+            pass
+    if decoded is not None:
         if req.printed_page is not None:
             decoded["printed_page"] = req.printed_page
         old_by_id = {b["id"].split(":")[-1]: b for b in decoded.get("blocks", [])}
@@ -1292,6 +1311,48 @@ def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest):
         save_review_state(book_id, rstate)
 
     return {"ok": True, "layout": layout, "decoded": decoded, "markdown": render_page_markdown(decoded)}
+
+
+def _sync_layout_after_coalesced_decode(book_id: str, pnum: int, layout: dict[str, Any], page_doc: dict[str, Any]) -> None:
+    """
+    When P2 `coalesce_prose_blocks_for_ocr()` merges sibling boxes (e.g. [block_14, block_15])
+    during full-page decode, sync `layout_p-*.json` atomically so absorbed siblings NEVER reappear
+    as empty 0-char ghost blocks when the user later edits that page in Studio!
+    """
+    merged_groups = [b for b in (page_doc.get("blocks") or []) if len(b.get("merged_block_ids") or []) > 1]
+    if not merged_groups:
+        return
+    dirs = get_book_dirs(book_id)
+    lpath = dirs["layouts"] / f"layout_p-{pnum}.json"
+    drop_ids: set[str] = set()
+    update_by_id: dict[str, dict[str, Any]] = {}
+    for db in merged_groups:
+        mids = list(db["merged_block_ids"])
+        keep_id = mids[0]
+        drop_ids.update(mids[1:])
+        update_by_id[keep_id] = db
+
+    new_blocks: list[dict[str, Any]] = []
+    ord_counter = 0
+    for lb in layout.get("blocks") or []:
+        if lb["id"] in drop_ids:
+            continue
+        if lb["id"] in update_by_id:
+            db = update_by_id[lb["id"]]
+            lb = {
+                **lb,
+                "role": db.get("role", lb["role"]),
+                "bbox": list(db["bbox"]),
+                "meta": {**(lb.get("meta") or {}), "highres_bbox": list(db["highres_bbox"])},
+            }
+        if lb.get("role") not in ("running_header", "page_number", "noise"):
+            ord_counter += 1
+            lb["reading_order"] = ord_counter
+        new_blocks.append(lb)
+
+    layout["blocks"] = new_blocks
+    layout.setdefault("page_metadata", {})["total_reading_blocks"] = ord_counter
+    _atomic_write_json(lpath, layout)
 
 
 @app.post("/api/books/{book_id}/page/{pnum}/decode")
@@ -1502,6 +1563,7 @@ def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
     with _VLM_DECODE_LOCK:
         page_doc = cursor.read_page(pnum, layout, force=req.force)
     with get_page_lock(book_id, pnum):
+        _sync_layout_after_coalesced_decode(book_id, pnum, layout, page_doc)
         for b in page_doc.get("blocks", []):
             b["needs_reocr"] = False
         page_doc["layout_dirty"] = False
@@ -1662,7 +1724,15 @@ def api_rationalize_page(book_id: str, pnum: int, req: RationalizeRequest):
             work_img = Image.open(work_path).convert("RGB")
         JOBS.log(f"Rationalizing {pid} via {model} (OpenCV coverage + coherence audit)...")
         with _VLM_DECODE_LOCK:
-            report = rationalize_page(layout, snap_doc, work_img, cli, model=model)
+            report = rationalize_page(
+                layout,
+                snap_doc,
+                work_img,
+                cli,
+                model=model,
+                ifttt_rules=load_ifttt_rules(IFTTT_RULES_PATH),
+                book_id=book_id,
+            )
     finally:
         if work_img is not None:
             work_img.close()
@@ -1731,6 +1801,7 @@ def api_apply_rationalization(book_id: str, pnum: int, req: RationalizeApplyRequ
                 blocks=updated_blocks,
                 printed_page=page_doc.get("printed_page"),
             ),
+            record_telemetry=False,
         )
 
         dec_now = json.loads(dpath.read_text(encoding="utf-8"))
@@ -1890,6 +1961,56 @@ def api_start_preread(book_id: str, req: PreReadRequest):
 # ======================================================================
 # Routes: Background Batch / Chapter / Autorun Jobs & Rebuild Index
 # ======================================================================
+def _is_page_human_protected(book_id: str, pnum: int, rstate: Optional[dict[str, Any]] = None) -> tuple[bool, str]:
+    """Returns `(is_protected, reason)` if page is verified, has human-edited OCR, or has human-edited layout."""
+    dirs = get_book_dirs(book_id)
+    pid = f"p-{pnum}"
+    rs = rstate if rstate is not None else load_review_state(book_id)
+    if (rs.get(pid) or {}).get("status") == "verified":
+        return True, "verified"
+    lpath = dirs["layouts"] / f"layout_{pid}.json"
+    if lpath.exists():
+        try:
+            lmeta = (json.loads(lpath.read_text(encoding="utf-8")) or {}).get("page_metadata") or {}
+            if lmeta.get("human_edited_layout"):
+                return True, "human_edited_layout"
+        except Exception:
+            pass
+    dpath = dirs["decoded"] / f"decoded_{pid}.json"
+    if dpath.exists():
+        try:
+            if (json.loads(dpath.read_text(encoding="utf-8")) or {}).get("human_edited"):
+                return True, "human_edited_ocr"
+        except Exception:
+            pass
+    return False, ""
+
+
+@app.get("/api/books/{book_id}/refresh-unedited-preview")
+def api_refresh_unedited_preview(book_id: str, pages: Optional[str] = None):
+    """Dry-run count of refreshable vs. human-protected pages before running `refresh_unedited_layouts`."""
+    total_book_pages = get_book_page_count(book_id)
+    page_list = parse_page_spec(pages, max_page=total_book_pages) if pages else list(range(1, total_book_pages + 1))
+    page_list = page_list or []
+    rstate = load_review_state(book_id)
+    protected: list[str] = []
+    refreshable: list[int] = []
+    for pnum in page_list:
+        is_prot, _reason = _is_page_human_protected(book_id, pnum, rstate)
+        if is_prot:
+            protected.append(f"p-{pnum}")
+        else:
+            refreshable.append(pnum)
+    return {
+        "ok": True,
+        "book_id": book_id,
+        "total_selected": len(page_list),
+        "refreshable_count": len(refreshable),
+        "protected_count": len(protected),
+        "protected_sample": protected[:12],
+    }
+
+
 @app.post("/api/jobs/start")
 def api_start_job(req: JobStartRequest):
     total_book_pages = get_book_page_count(req.book_id)
@@ -1918,7 +2039,7 @@ def api_start_job(req: JobStartRequest):
 
         decoder = None
         cursor = None
-        if req.mode != "layout_only":
+        if req.mode not in ("layout_only", "refresh_unedited_layouts"):
             decoder = DivideAndConquerDecoder(DecoderConfig(ollama_url=req.ollama_url, enable_thinking=False))
             if not decoder.online:
                 raise RuntimeError(f"Ollama VLM server not reachable at {req.ollama_url}")
@@ -1956,38 +2077,54 @@ def api_start_job(req: JobStartRequest):
 
             pid = f"p-{pnum}"
             try:
-                layout = ensure_page_layout(req.book_id, pnum, force=False)
-                pm = layout["page_metadata"]
-
-                if req.mode == "layout_only":
-                    JOBS.log(f"Layout {pid}: {pm['page_type']} (rot={pm['body_rotation_deg']}°, blocks={pm['total_reading_blocks']})")
+                if req.mode == "refresh_unedited_layouts":
+                    is_prot, prot_reason = _is_page_human_protected(req.book_id, pnum)
+                    if is_prot:
+                        JOBS.log(f"Protected {pid} ({prot_reason} lock preserved; skipped)")
+                    else:
+                        with get_page_lock(req.book_id, pnum):
+                            layout = ensure_page_layout(req.book_id, pnum, force=True)
+                            dpath = dirs["decoded"] / f"decoded_{pid}.json"
+                            if dpath.exists():
+                                existing = json.loads(dpath.read_text(encoding="utf-8"))
+                                existing["layout_dirty"] = True
+                                _atomic_write_json(dpath, existing)
+                        pm = layout["page_metadata"]
+                        JOBS.log(f"Refreshed unedited {pid}: {pm['page_type']} (blocks={pm['total_reading_blocks']})")
                 else:
-                    dpath = dirs["decoded"] / f"decoded_{pid}.json"
-                    needs_redecode = req.force or not dpath.exists()
-                    if dpath.exists() and not req.force:
-                        existing = json.loads(dpath.read_text(encoding="utf-8"))
-                        if existing.get("layout_dirty"):
-                            needs_redecode = True
-                            JOBS.log(f"Re-decoding {pid} (layout edited since last OCR)...")
-                        elif existing.get("human_edited"):
-                            JOBS.log(f"Skip {pid} (human-edited lock preserved)")
-                            cursor._advance_cursor_from_decoded_page(existing)
-                        else:
-                            JOBS.log(f"Cached {pid} (already decoded)")
-                            cursor._advance_cursor_from_decoded_page(existing)
-                    if needs_redecode:
-                        JOBS.log(f"Decoding {pid} ({pm['total_reading_blocks']} blocks, rot={pm['body_rotation_deg']}°)...")
-                        pdoc = cursor.read_page(pnum, layout, force=True)
-                        pdoc["layout_dirty"] = False
-                        if req.auto_polish:
-                            raw_md = render_page_markdown(pdoc, use_polished=False)
-                            pres = polish_page_markdown(raw_md, pdoc, decoder.client, model=decoder.vision_model)
-                            if pres.get("ok"):
-                                pdoc["polished_markdown"] = pres["markdown"]
-                                pdoc["polish_stats"] = pres["stats"]
-                                JOBS.log(f"Auto-polished {pid} (fidelity={pres['stats']['numeric_fidelity']*100:.1f}%)")
-                        _atomic_write_json(dpath, pdoc)
-                        JOBS.log(f"Done {pid} -> printed p.{pdoc.get('printed_page')} | glossary={len(cursor.state.live_glossary)} terms")
+                    layout = ensure_page_layout(req.book_id, pnum, force=False)
+                    pm = layout["page_metadata"]
+
+                    if req.mode == "layout_only":
+                        JOBS.log(f"Layout {pid}: {pm['page_type']} (rot={pm['body_rotation_deg']}°, blocks={pm['total_reading_blocks']})")
+                    else:
+                        dpath = dirs["decoded"] / f"decoded_{pid}.json"
+                        needs_redecode = req.force or not dpath.exists()
+                        if dpath.exists() and not req.force:
+                            existing = json.loads(dpath.read_text(encoding="utf-8"))
+                            if existing.get("layout_dirty"):
+                                needs_redecode = True
+                                JOBS.log(f"Re-decoding {pid} (layout edited since last OCR)...")
+                            elif existing.get("human_edited"):
+                                JOBS.log(f"Skip {pid} (human-edited lock preserved)")
+                                cursor._advance_cursor_from_decoded_page(existing)
+                            else:
+                                JOBS.log(f"Cached {pid} (already decoded)")
+                                cursor._advance_cursor_from_decoded_page(existing)
+                        if needs_redecode:
+                            JOBS.log(f"Decoding {pid} ({pm['total_reading_blocks']} blocks, rot={pm['body_rotation_deg']}°)...")
+                            pdoc = cursor.read_page(pnum, layout, force=True)
+                            _sync_layout_after_coalesced_decode(req.book_id, pnum, layout, pdoc)
+                            pdoc["layout_dirty"] = False
+                            if req.auto_polish:
+                                raw_md = render_page_markdown(pdoc, use_polished=False)
+                                pres = polish_page_markdown(raw_md, pdoc, decoder.client, model=decoder.vision_model)
+                                if pres.get("ok"):
+                                    pdoc["polished_markdown"] = pres["markdown"]
+                                    pdoc["polish_stats"] = pres["stats"]
+                                    JOBS.log(f"Auto-polished {pid} (fidelity={pres['stats']['numeric_fidelity']*100:.1f}%)")
+                            _atomic_write_json(dpath, pdoc)
+                            JOBS.log(f"Done {pid} -> printed p.{pdoc.get('printed_page')} | glossary={len(cursor.state.live_glossary)} terms")
             except Exception as exc:
                 if _is_infra_error(exc) and decoder is not None:
                     JOBS.log(
@@ -2017,7 +2154,7 @@ def api_start_job(req: JobStartRequest):
             with JOBS.lock:
                 JOBS.state["completed"] = idx
 
-        if not JOBS.stop_event.is_set() and req.mode != "layout_only":
+        if not JOBS.stop_event.is_set() and req.mode not in ("layout_only", "refresh_unedited_layouts"):
             JOBS.log(f"Assembling book.md + rebuilding 768-d semantic index on {req.embed_url}...")
             try:
                 stats = rebuild_book_and_index(req.book_id, embed_url=req.embed_url)
@@ -2488,6 +2625,7 @@ def _execute_qa_sweep(book_id: str, req: QASweepRequest) -> dict[str, Any]:
     protected_count = 0
     rationalized_count = 0
     total_actions = 0
+    active_ifttt_rules = load_ifttt_rules(IFTTT_RULES_PATH)
 
     for idx, pnum in enumerate(target_pages):
         if JOBS.stop_event.is_set() and req.run_async:
@@ -2503,6 +2641,7 @@ def _execute_qa_sweep(book_id: str, req: QASweepRequest) -> dict[str, Any]:
             decoder=decoder,
             allow_vlm=req.allow_vlm,
             check_uncovered_ink=req.check_uncovered_ink,
+            ifttt_rules=active_ifttt_rules,
         )
         if res.get("reason") == "human_protected":
             protected_count += 1
@@ -2529,12 +2668,27 @@ def _execute_qa_sweep(book_id: str, req: QASweepRequest) -> dict[str, Any]:
                     dpath = dirs["decoded"] / f"decoded_{pid}.json"
                     layout = ensure_page_layout(book_id, pnum, force=False)
                     pdoc = json.loads(dpath.read_text(encoding="utf-8"))
-                    rat = rationalize_page(pdoc, layout, rat_client, model=req.model)
+                    work_img = None
+                    try:
+                        img_path = dirs["images"] / f"{pid}.jpg"
+                        if img_path.exists():
+                            work_img = Image.open(img_path).convert("RGB")
+                    except Exception:
+                        work_img = None
+                    rat = rationalize_page(
+                        layout,
+                        pdoc,
+                        work_img,
+                        rat_client,
+                        model=req.model,
+                        ifttt_rules=active_ifttt_rules,
+                        book_id=book_id,
+                    )
                     pdoc["rationalization"] = rat
                     _atomic_write_json(dpath, pdoc)
                     rationalized_count += 1
-                    if rat.get("summary"):
-                        note_summary = f"Rationalizer: {rat['summary']}"
+                    if rat.get("verdict"):
+                        note_summary = f"Rationalizer: {rat['verdict']}"
                 except Exception as exc:
                     JOBS.log(f"Agent 3 Rationalizer skipped on {pid}: {exc}")
             flagged_count += 1
@@ -2584,6 +2738,110 @@ def api_qa_sweep(book_id: str, req: Optional[QASweepRequest] = None):
             raise HTTPException(status_code=409, detail="Another background job is already running.")
         return {"ok": True, "async": True, "job": JOBS.snapshot()}
     return _execute_qa_sweep(book_id, req)
+
+
+# ======================================================================
+# Human-in-the-Loop IFTTT Learned Validation Rules API
+# ======================================================================
+@app.get("/api/ifttt/rules")
+def api_list_ifttt_rules(book_id: Optional[str] = None, min_support: int = 2):
+    """Returns active IFTTT rules, plus auto-mined suggestions & verified-page backtests for `book_id`."""
+    rules = load_ifttt_rules(IFTTT_RULES_PATH)
+    suggestions: list[dict[str, Any]] = []
+    corrections_count = 0
+    recent_corrections: list[dict[str, Any]] = []
+
+    if book_id:
+        dirs = get_book_dirs(book_id)
+        rstate = load_review_state(book_id)
+        events = load_corrections(dirs["root"])
+        corrections_count = len(events)
+        recent_corrections = events[-10:][::-1]
+
+        # Attach live verified-page backtest stats to each saved rule
+        enriched_rules: list[dict[str, Any]] = []
+        for r in rules:
+            rcopy = dict(r)
+            scope = rcopy.get("scope") or "global"
+            if scope in ("global", book_id):
+                rcopy["backtest"] = backtest_rule(rcopy, dirs["root"], book_id, review_state=rstate)
+            enriched_rules.append(rcopy)
+        rules = enriched_rules
+
+        # Mine recurring manual-edit patterns and backtest each candidate
+        mined = mine_candidate_rules(
+            dirs["root"],
+            book_id,
+            min_support=max(1, int(min_support)),
+            existing_rules=rules,
+        )
+        for cand in mined:
+            cand["backtest"] = backtest_rule(cand, dirs["root"], book_id, review_state=rstate)
+            suggestions.append(cand)
+
+    return {
+        "ok": True,
+        "book_id": book_id,
+        "rules": rules,
+        "suggestions": suggestions,
+        "corrections_count": corrections_count,
+        "recent_corrections": recent_corrections,
+    }
+
+
+@app.post("/api/ifttt/rules")
+def api_upsert_ifttt_rule(payload: dict[str, Any]):
+    """Creates or updates an IFTTT rule in `knowledge/ifttt_rules.json` and optionally backtests it."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Rule payload must be a JSON object.")
+    book_id = payload.get("book_id")
+    rule_in = payload.get("rule") if isinstance(payload.get("rule"), dict) else payload
+    if not isinstance(rule_in.get("if"), dict) or not rule_in.get("if"):
+        raise HTTPException(status_code=400, detail="Rule must include a non-empty `if` conditions dict.")
+    if not isinstance(rule_in.get("then"), dict) or not rule_in["then"].get("op"):
+        raise HTTPException(status_code=400, detail="Rule must include a `then` action with `op`.")
+    try:
+        saved = upsert_ifttt_rule(IFTTT_RULES_PATH, rule_in)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    bt = None
+    target_book = book_id or (saved["scope"] if saved["scope"] != "global" else None)
+    if target_book:
+        dirs = get_book_dirs(target_book)
+        if dirs["root"].exists():
+            bt = backtest_rule(saved, dirs["root"], target_book, review_state=load_review_state(target_book))
+    JOBS.log(f"Saved IFTTT rule '{saved['name']}' (id={saved['id']}, scope={saved['scope']}, mode={saved['mode']}).")
+    return {"ok": True, "rule": saved, "backtest": bt}
+
+
+@app.delete("/api/ifttt/rules/{rule_id}")
+def api_delete_ifttt_rule(rule_id: str):
+    """Deletes a saved IFTTT rule by ID."""
+    removed = delete_ifttt_rule(IFTTT_RULES_PATH, rule_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"IFTTT rule '{rule_id}' not found.")
+    JOBS.log(f"Deleted IFTTT rule '{rule_id}'.")
+    return {"ok": True, "deleted": rule_id}
+
+
+@app.post("/api/ifttt/backtest")
+def api_backtest_ifttt_rule(payload: dict[str, Any]):
+    """Dry-runs any candidate or active IFTTT rule against all decoded pages of `book_id`."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload must be a JSON object.")
+    book_id = payload.get("book_id")
+    rule = payload.get("rule") if isinstance(payload.get("rule"), dict) else payload
+    if not book_id:
+        raise HTTPException(status_code=400, detail="`book_id` is required for backtesting.")
+    if not isinstance(rule.get("if"), dict) or not rule.get("if"):
+        raise HTTPException(status_code=400, detail="Rule must include a non-empty `if` dict.")
+    if not isinstance(rule.get("then"), dict) or not rule["then"].get("op"):
+        raise HTTPException(status_code=400, detail="Rule must include a `then` dict with `op`.")
+    dirs = get_book_dirs(book_id)
+    rstate = load_review_state(book_id)
+    bt = backtest_rule(rule, dirs["root"], book_id, review_state=rstate)
+    return {"ok": True, "book_id": book_id, "backtest": bt}
 
 
 if __name__ == "__main__":

@@ -21,7 +21,9 @@ from typing import Any, Optional
 from PIL import Image
 
 from src.book_cursor import DivideAndConquerDecoder, resolve_printed_page_from_anchors
+from src.ifttt_rules import evaluate_ifttt_rules
 from src.rationalizer import detect_uncovered_ink_regions
+from src.table_strategies import FlowCrossingOrderStrategy
 
 _INFRA_NOTE_PAT = re.compile(
     r"(?:HTTPConnectionPool|Max retries exceeded|Read timed out|ConnectTimeout|Connection refused|actively refused|503 Service Unavailable|502 Bad Gateway)",
@@ -189,6 +191,24 @@ def audit_page_deterministic(
                             "detail": f"Table {short_id} has ragged column counts ({min(col_counts)}..{max(col_counts)}).",
                         }
                     )
+                # Detect unencoded multi-row grouped headers (trailing empty cells OR long repeated `Group: Sub` prefixes / `Col N` tail)
+                if len(tlines) >= 4:
+                    hdr_cells = [c.strip() for c in tlines[0].strip("|").split("|")]
+                    non_empty_h = [i for i, c in enumerate(hdr_cells) if c]
+                    trailing_empty_h = [i for i, c in enumerate(hdr_cells) if not c and any(j < i for j in non_empty_h)]
+                    long_prefixed = [c.split(": ", 1)[0].strip() for c in hdr_cells if ": " in c and len(c.split(": ", 1)[0].strip()) > 14]
+                    has_repeated_long_prefix = any(long_prefixed.count(p) >= 2 for p in set(long_prefixed))
+                    has_dummy_col = any(re.match(r"^Col\s+\d+$", c, re.I) for c in hdr_cells)
+                    if trailing_empty_h or has_repeated_long_prefix or has_dummy_col:
+                        issues.append(
+                            {
+                                "code": "unencoded_multi_row_table_header",
+                                "severity": "medium",
+                                "block_id": short_id,
+                                "auto_fix": "normalize_table_headers",
+                                "detail": f"Table {short_id} has unencoded spanning/prefixed header row.",
+                            }
+                        )
 
         if role in ("illustration", "map"):
             ap = blk.get("asset_path")
@@ -219,7 +239,11 @@ def audit_page_deterministic(
 
         if role == "paragraph" and running_headers:
             rh0 = running_headers[0]
-            if len(rh0) >= 6:
+            # Only flag as a duplicate running header if the block sits near the top margin (<14% height);
+            # NEVER strip authentic mid-page chapter titles (e.g. `APPENDIX B` at y=294 on DMG p-174!).
+            page_h = int((layout or {}).get("page_metadata", {}).get("source_height") or 1000)
+            blk_y1 = (blk.get("bbox") or [0, 0, 0, 0])[1]
+            if len(rh0) >= 6 and blk_y1 < page_h * 0.14:
                 first_line = content.splitlines()[0].strip("*# ").strip()
                 if first_line.lower() == rh0.lower() and len(content.splitlines()) >= 2:
                     issues.append(
@@ -233,14 +257,112 @@ def audit_page_deterministic(
                         }
                     )
 
-    # 3. Optional OpenCV uncovered-ink detector (reuses Rationalizer's geometry check!)
+        # 2a. Zero-HTML Leak Check (no raw <table>/<tr>/<td>/<th>/<sub>/<sup>/<br> allowed in Markdown!)
+        if re.search(r"</?(?:table|tr|td|th|thead|tbody|sub|sup|br|div|span)\b", content, re.I):
+            issues.append(
+                {
+                    "code": "raw_html_leak",
+                    "severity": "high",
+                    "block_id": short_id,
+                    "auto_fix": "compile_html_to_markdown",
+                    "detail": f"Block {short_id} ({role}) contains raw HTML tags instead of clean Markdown.",
+                }
+            )
+
+        # 2b. Oversized monster paragraph box swallowing multi-column/art content (e.g. p-173:block_9, p-174:block_38)
+        if layout and role not in ("illustration", "map", "table", "running_header", "page_number", "noise"):
+            pm = layout.get("page_metadata") or {}
+            sw = int(pm.get("source_width") or 800)
+            sh = int(pm.get("source_height") or 1000)
+            bb = blk.get("bbox") or [0, 0, 0, 0]
+            bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+            if bw > sw * 0.72 and bh > sh * 0.30:
+                issues.append(
+                    {
+                        "code": "oversized_mixed_block",
+                        "severity": "high",
+                        "block_id": short_id,
+                        "auto_fix": "escalate_rationalizer",
+                        "detail": f"Block {short_id} ({role}) spans {int(bw*100/sw)}%W x {int(bh*100/sh)}%H (likely swallows columns/art).",
+                    }
+                )
+
+        # 2c. Un-tagged dice table sitting inside a `paragraph` (e.g. p-173:block_6, block_7)
+        if role == "paragraph" and content:
+            dice_rows = len(re.findall(r"(?m)^\s*(?:\d{1,2}\s*[-–]\s*\d{1,2}|\d{1,2})\s{2,}\S", content))
+            if dice_rows >= 3 or (re.search(r"\bTABLE\s+[IVX0-9]+", content) and re.search(r"\bDie\b", content)):
+                issues.append(
+                    {
+                        "code": "untagged_dice_table",
+                        "severity": "medium",
+                        "block_id": short_id,
+                        "auto_fix": "escalate_rationalizer",
+                        "detail": f"Paragraph {short_id} appears to be an untagged dice table ({dice_rows} dice rows).",
+                    }
+                )
+
+    # 3. Geometric Flow-Crossing Reading Order Audit (catches p-172 & p-174 zigzags / backward jumps!)
+    if layout and layout.get("blocks"):
+        pm = layout.get("page_metadata") or {}
+        sw = int(pm.get("source_width") or 800)
+        sh = int(pm.get("source_height") or 1000)
+        flow = FlowCrossingOrderStrategy.audit_reading_order(layout["blocks"], sw, sh)
+        if not flow["is_clean"] and flow.get("order_differs"):
+            issues.append(
+                {
+                    "code": "scrambled_reading_order",
+                    "severity": "high" if (flow["backward_col_jumps"] or flow["column_zigzags"] >= 2) else "medium",
+                    "block_id": None,
+                    "auto_fix": "escalate_rationalizer",
+                    "flow_energy": flow["energy"],
+                    "detail": (
+                        f"Scrambled reading order (energy={flow['energy']}: "
+                        f"{len(flow['backward_col_jumps'])} backward jumps, "
+                        f"{flow['column_zigzags']} L/R zigzags, {flow['segment_crossings']} crossings)."
+                    ),
+                }
+            )
+
+    # 3b. Flag weird illustration-overlaps-text/table geometry so humans spot-check diagonal/wrap-around art!
+    if layout and layout.get("blocks"):
+        l_blks = layout["blocks"]
+        art_blks = [b for b in l_blks if b.get("role") == "illustration" and b.get("bbox")]
+        txt_blks = [b for b in l_blks if b.get("role") in ("header", "table", "paragraph", "list", "note_or_legend") and b.get("bbox")]
+        for ab in art_blks:
+            ax1, ay1, ax2, ay2 = ab["bbox"]
+            ov_ids = []
+            for tb in txt_blks:
+                tx1, ty1, tx2, ty2 = tb["bbox"]
+                ix1, iy1 = max(ax1, tx1), max(ay1, ty1)
+                ix2, iy2 = min(ax2, tx2), min(ay2, ty2)
+                if ix2 > ix1 and iy2 > iy1:
+                    inter = (ix2 - ix1) * (iy2 - iy1)
+                    t_area = max(1, (tx2 - tx1) * (ty2 - ty1))
+                    if inter / float(t_area) >= 0.15:
+                        ov_ids.append(tb["id"])
+            if ov_ids:
+                issues.append(
+                    {
+                        "code": "art_overlaps_text_or_table",
+                        "severity": "medium",
+                        "block_id": ab["id"],
+                        "auto_fix": None,
+                        "detail": f"Illustration {ab['id']} overlaps {', '.join(ov_ids[:4])} — human spot-check recommended.",
+                    }
+                )
+
+    # 4. Optional OpenCV uncovered-ink detector (reuses Rationalizer's geometry check!)
     if check_uncovered_ink and layout:
         try:
-            hi_path = Path(layout.get("page_metadata", {}).get("highres_path") or "")
-            if hi_path.exists():
-                uncovered = detect_uncovered_ink_regions(layout, hi_path)
+            src_path = Path(layout.get("page_metadata", {}).get("source_path") or "")
+            if src_path.exists():
+                with Image.open(src_path) as wimg:
+                    uncovered = detect_uncovered_ink_regions(wimg, layout)
+                pm = layout.get("page_metadata") or {}
+                page_area = float(max(1, int(pm.get("source_width") or 800) * int(pm.get("source_height") or 1000)))
                 for reg in uncovered:
-                    if reg.get("area_ratio", 0) >= 0.012:
+                    area_ratio = (reg.get("width", 0) * reg.get("height", 0)) / page_area
+                    if area_ratio >= 0.012:
                         issues.append(
                             {
                                 "code": "uncovered_ink_region",
@@ -248,8 +370,7 @@ def audit_page_deterministic(
                                 "block_id": None,
                                 "auto_fix": "add_uncovered_box",
                                 "bbox": reg["bbox"],
-                                "highres_bbox": reg.get("highres_bbox"),
-                                "detail": f"Uncovered ink region detected ({reg.get('area_ratio', 0)*100:.1f}% of page area).",
+                                "detail": f"Uncovered ink region detected ({area_ratio*100:.1f}% of page area).",
                             }
                         )
         except Exception:
@@ -296,6 +417,7 @@ def heal_page_autonomous(
     allow_vlm: bool = False,
     check_uncovered_ink: bool = False,
     max_attempts: int = 2,
+    ifttt_rules: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """
     Agent 2 (Autonomous Self-Healer):
@@ -314,8 +436,9 @@ def heal_page_autonomous(
     page_doc = json.loads(dpath.read_text(encoding="utf-8"))
     layout = json.loads(lpath.read_text(encoding="utf-8")) if lpath.exists() else None
 
-    # Hard human-protection guard
-    if (review_entry or {}).get("status") == "verified" or page_doc.get("human_edited"):
+    # Hard human-protection guard (protects verified pages, edited OCR, AND manually edited layouts!)
+    human_edited_layout = bool((layout or {}).get("page_metadata", {}).get("human_edited_layout"))
+    if (review_entry or {}).get("status") == "verified" or page_doc.get("human_edited") or human_edited_layout:
         audit = audit_page_deterministic(page_doc, layout, book_root=book_root, book_map=book_map, check_uncovered_ink=False)
         return {
             "page_id": pid,
@@ -330,7 +453,13 @@ def heal_page_autonomous(
     audit_before = audit_page_deterministic(
         page_doc, layout, book_root=book_root, book_map=book_map, check_uncovered_ink=check_uncovered_ink
     )
-    if audit_before["auto_verifiable"]:
+    ifttt_auto_hits: list[dict[str, Any]] = []
+    ifttt_propose_hits: list[dict[str, Any]] = []
+    if ifttt_rules and layout:
+        ifttt_auto_hits = evaluate_ifttt_rules(layout, page_doc, ifttt_rules, book_id=book_id, modes=("auto_apply",))
+        ifttt_propose_hits = evaluate_ifttt_rules(layout, page_doc, ifttt_rules, book_id=book_id, modes=("propose",))
+
+    if audit_before["auto_verifiable"] and not ifttt_auto_hits and not ifttt_propose_hits:
         return {
             "page_id": pid,
             "skipped": False,
@@ -355,6 +484,42 @@ def heal_page_autonomous(
     layout_changed = False
     doc_changed = False
     cur_audit = audit_before
+
+    # Apply human-approved `auto_apply` IFTTT rules first!
+    for ih in ifttt_auto_hits:
+        op = ih.get("op")
+        sid = ih.get("block_id")
+        if op == "retag" and sid and ih.get("new_role"):
+            new_role = ih["new_role"]
+            for b in page_doc.get("blocks", []):
+                if b["id"].split(":")[-1] == sid and b.get("role") != new_role:
+                    b["role"] = new_role
+                    b["needs_reocr"] = True
+                    doc_changed = True
+            if layout:
+                for lb in layout.get("blocks", []):
+                    if lb["id"] == sid and lb.get("role") != new_role:
+                        lb["role"] = new_role
+                        layout_changed = True
+            actions_taken.append(ih["summary"])
+        elif op == "delete" and sid:
+            page_doc["blocks"] = [b for b in page_doc.get("blocks", []) if b["id"].split(":")[-1] != sid]
+            if layout:
+                layout["blocks"] = [lb for lb in layout.get("blocks", []) if lb["id"] != sid]
+                layout_changed = True
+            doc_changed = True
+            actions_taken.append(ih["summary"])
+        elif op == "reocr" and sid:
+            for b in page_doc.get("blocks", []):
+                if b["id"].split(":")[-1] == sid:
+                    b["needs_reocr"] = True
+                    doc_changed = True
+            actions_taken.append(ih["summary"])
+
+    if doc_changed or layout_changed:
+        cur_audit = audit_page_deterministic(
+            page_doc, layout, book_root=book_root, book_map=book_map, check_uncovered_ink=check_uncovered_ink
+        )
 
     for _attempt in range(max(1, min(2, max_attempts))):
         if cur_audit["auto_verifiable"]:
@@ -403,6 +568,34 @@ def heal_page_autonomous(
                     layout["blocks"] = [lb for lb in layout.get("blocks", []) if lb["id"] != sid]
                     if len(layout["blocks"]) < orig_ln:
                         layout_changed = True
+
+            elif fix == "compile_html_to_markdown" and sid:
+                for b in page_doc.get("blocks", []):
+                    if b["id"].split(":")[-1] == sid:
+                        old_c = b.get("content") or ""
+                        new_c = DivideAndConquerDecoder._clean_ocr_response(old_c)
+                        if new_c != old_c:
+                            b["content"] = new_c
+                            if b.get("role") == "table" and "|" in new_c:
+                                _, st = DivideAndConquerDecoder._merge_markdown_table_slices([new_c])
+                                b["structured_table"] = st
+                            doc_changed = True
+                            progress = True
+                            actions_taken.append(f"compiled raw HTML -> clean Markdown on {sid} (0 VLM cost)")
+
+            elif fix == "normalize_table_headers" and sid:
+                for b in page_doc.get("blocks", []):
+                    if b["id"].split(":")[-1] == sid and b.get("role") == "table":
+                        old_c = b.get("content") or ""
+                        new_c, st = DivideAndConquerDecoder._merge_markdown_table_slices([old_c])
+                        if new_c != old_c and st.get("headers"):
+                            b["content"] = new_c
+                            b["structured_table"] = st
+                            doc_changed = True
+                            progress = True
+                            actions_taken.append(
+                                f"encoded grouped table headers on {sid} ({st.get('header_strategy')}, 0 VLM cost)"
+                            )
 
             elif fix == "sync_printed_page" and iss.get("expected_printed_page") is not None:
                 page_doc["printed_page"] = int(iss["expected_printed_page"])
@@ -466,7 +659,7 @@ def heal_page_autonomous(
         tmp_l.write_text(json.dumps(layout, indent=2, ensure_ascii=False), encoding="utf-8")
         tmp_l.replace(lpath)
 
-    rec_status = "auto_verified" if cur_audit["passed"] else "flagged"
+    rec_status = "auto_verified" if (cur_audit["passed"] and not ifttt_propose_hits) else "flagged"
     return {
         "page_id": pid,
         "skipped": False,
@@ -475,6 +668,7 @@ def heal_page_autonomous(
         "audit_before": audit_before,
         "audit_after": cur_audit,
         "actions_taken": actions_taken,
+        "ifttt_proposals": ifttt_propose_hits,
         "recommended_status": rec_status,
     }
 
