@@ -186,6 +186,64 @@ class TestTableStrategiesAndRationalizer(unittest.TestCase):
                     4,
                 )
 
+        # p-76 (Assassins / Monsters / Magic Weapons / Undead): ZERO false illustrations, 4 unified tables!
+        p76_lay_path = Path("D:/D-and-D/workspace/dmg/layouts/layout_p-76.json")
+        if p76_lay_path.exists():
+            src76 = Path(json.loads(p76_lay_path.read_text(encoding="utf-8")).get("page_metadata", {}).get("source_path") or "")
+            if src76.exists():
+                l76 = eng.analyze_page(src76, page_id="p-76")
+                b76 = l76["blocks"]
+                self.assertEqual([b for b in b76 if b["role"] == "illustration"], [])
+                self.assertEqual(len([b for b in b76 if b["role"] == "table"]), 4)
+
+        # p-77 (Psionic vs. Psionic): ZERO false illustrations, 1 intact full-width Psionic table, 1 list!
+        p77_lay_path = Path("D:/D-and-D/workspace/dmg/layouts/layout_p-77.json")
+        if p77_lay_path.exists():
+            src77 = Path(json.loads(p77_lay_path.read_text(encoding="utf-8")).get("page_metadata", {}).get("source_path") or "")
+            if src77.exists():
+                l77 = eng.analyze_page(src77, page_id="p-77")
+                b77 = l77["blocks"]
+                pm77 = l77["page_metadata"]
+                sw77, sh77 = pm77["source_width"], pm77["source_height"]
+                self.assertEqual([b for b in b77 if b["role"] == "illustration"], [])
+                full_psionic = [
+                    b for b in b77
+                    if b["role"] == "table"
+                    and (b["bbox"][2] - b["bbox"][0]) > sw77 * 0.80
+                    and (b["bbox"][3] - b["bbox"][1]) > sh77 * 0.35
+                ]
+                self.assertEqual(len(full_psionic), 1)
+                self.assertGreaterEqual(len([b for b in b77 if b["role"] == "list"]), 1)
+
+    def test_rowspan_flattening_repeats_group_cell_on_every_row(self):
+        from src.book_cursor import DivideAndConquerDecoder
+
+        # Case 1: HTML <td rowspan="3">01 to 25</td> repeats value cleanly on all 3 rows
+        html_rs = (
+            "<table>"
+            "<tr><th>Psionic Strength</th><th>Attack Mode</th><th>Mind Blank</th></tr>"
+            "<tr><td rowspan='3'>01 to 25</td><td>Psionic Blast</td><td>3</td></tr>"
+            "<tr><td>Mind Thrust</td><td>12</td></tr>"
+            "<tr><td>Ego Whip</td><td>8</td></tr>"
+            "</table>"
+        )
+        md1, st1 = DivideAndConquerDecoder._merge_markdown_table_slices([html_rs])
+        self.assertEqual([r[0] for r in st1["rows"]], ["01 to 25", "01 to 25", "01 to 25"])
+        self.assertNotIn("<td", md1.lower())
+
+        # Case 2: Markdown table with >=2 grouped col-0 blank-filled rowspans forward-fills cleanly!
+        md_rs = (
+            "| Strength | Attack Mode | Mind Blank |\n"
+            "| --- | --- | --- |\n"
+            "| 01 to 25 | Psionic Blast | 3 |\n"
+            "| | Mind Thrust | 12 |\n"
+            "| 26 to 50 | Psionic Blast | 6 |\n"
+            "| | Mind Thrust | 15 |"
+        )
+        md2, st2 = DivideAndConquerDecoder._merge_markdown_table_slices([md_rs])
+        self.assertEqual([r[0] for r in st2["rows"]], ["01 to 25", "01 to 25", "26 to 50", "26 to 50"])
+        self.assertIn("| 26 to 50 | Mind Thrust | 15 |", md2)
+
     def test_list_block_strategy_and_3_level_list_markdown_normalizer(self):
         from src.book_cursor import DivideAndConquerDecoder
         from src.table_strategies import LayoutContext, ListBlockStrategy

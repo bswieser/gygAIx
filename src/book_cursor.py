@@ -1488,6 +1488,8 @@ class DivideAndConquerDecoder:
                 "Transcribe this RPG manual table into PURE, CLEAN GitHub-Flavored Markdown (NO HTML tags, NO <table>/<tr>/<td>/colspan).\n"
                 "- GROUPED / MULTI-ROW HEADERS: Flatten any spanning super-header into each sub-column header using `Group: SubCol` encoding "
                 "(e.g., if 'Attacker Level' spans '1-3', '4-6', '7-9', write `| Attacker Level: 1-3 | Attacker Level: 4-6 | Attacker Level: 7-9 |`).\n"
+                "- ROW-SPANNED GROUP CELLS: If a cell in column 1 spans multiple rows vertically (e.g., '01 to 25' spanning 5 attack modes), "
+                "REPEAT that exact group value on EVERY row of the group so every Markdown row is self-contained (never leave column 1 blank or split '01' / 'to' / '25' across separate rows!).\n"
                 "- WRAPPED HEADERS: Join multi-line column headers with a space inside ONE header cell (never spill header words into data row 1).\n"
                 "- Preserve every dice range (e.g., 01-15, 1-6/1-6/3-18), symbol (*, **, —), and row verbatim.\n"
                 f"{indent_rule}"
@@ -1768,7 +1770,8 @@ class DivideAndConquerDecoder:
                     cell_txt = txt if (k == 0 or is_th) else ""
                     row_vals.append(cell_txt)
                     if rspan > 1:
-                        active_rowspans[col] = (rspan - 1, txt if is_th else "", is_th)
+                        # Repeat rowspan value on EVERY spanned row (both headers AND data group cells like `01 to 25`!)
+                        active_rowspans[col] = (rspan - 1, txt, is_th)
                     col += 1
 
             _consume_rowspans()
@@ -2190,6 +2193,33 @@ class DivideAndConquerDecoder:
                 "rows": [],
                 "notes": notes,
             }
+
+        # Deterministic col-0 rowspan forward-fill: if >=2 distinct group labels in col 0 are each followed
+        # by consecutive blank col-0 data rows (e.g. `01 to 25` spanning 5 attack modes on DMG p-77!),
+        # repeat the col-0 group value so every Markdown row is self-contained!
+        if len(headers) >= 3 and len(rows) >= 4:
+            groups_with_blanks = 0
+            cur_val = ""
+            saw_blank_for_cur = False
+            for r in rows:
+                c0 = (r[0] or "").strip() if r else ""
+                rest_nonempty = any((c or "").strip() for c in r[1:])
+                if c0:
+                    cur_val = c0
+                    saw_blank_for_cur = False
+                elif cur_val and rest_nonempty and not saw_blank_for_cur:
+                    groups_with_blanks += 1
+                    saw_blank_for_cur = True
+            if groups_with_blanks >= 2:
+                cur_val = ""
+                for r in rows:
+                    if not r:
+                        continue
+                    c0 = (r[0] or "").strip()
+                    if c0:
+                        cur_val = c0
+                    elif cur_val and any((c or "").strip() for c in r[1:]):
+                        r[0] = cur_val
 
         md_lines = [
             "| " + " | ".join(headers) + " |",

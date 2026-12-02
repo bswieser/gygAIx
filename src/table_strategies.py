@@ -79,25 +79,33 @@ class GreyBandTableStrategy:
         bars: list[list[int]] = []
         for cid in range(1, n_cc):
             bx, by, bw, bh, area = [int(v) for v in stats[cid]]
-            # A printed shaded row band is 1-4 text rows tall (<= 7.5% of page height), never a full column shadow!
-            if bw < int(w * 0.28) or bh < 6 or bh > int(h * 0.075):
+            # A printed shaded row band is 1-6 text rows tall (<= 13.5% of page height, e.g. 5-row Psionic/Undead matrices!)
+            if bw < int(w * 0.28) or bh < 6 or bh > int(h * 0.135):
                 continue
             fill = area / float(max(1, bw * bh))
-            if fill < 0.72:
+            if fill < 0.65:
                 continue
             # Homogeneity check on non-text-ink pixels (`gray >= 105`) inside the bar so dark-grey
             # bands (e.g. PHB p-20 gray=162 that Otsu binarized into body_mask) still measure cleanly!
+            # Raw un-dilated shade check: at least 45% of pixels in the bar must genuinely be
+            # grey-band shading (completely rejects unshaded white-paper prose text halos like p-77 #1/#12!)
+            raw_shade_frac = float(np.mean(shade[by : by + bh, bx : bx + bw]))
+            if raw_shade_frac < 0.45:
+                continue
             roi_g = body_gray[by : by + bh, bx : bx + bw]
             bg_pix = roi_g[roi_g >= 105]
-            if bg_pix.size < 20:
+            dark_frac = float(np.mean(roi_g < 105))
+            if bg_pix.size < 20 or dark_frac > 0.30:
                 continue
             bar_med = float(np.median(bg_pix))
-            if float(np.std(bg_pix)) > 24.0 or bar_med > hi_g + 6.0:
+            bar_std = float(np.std(bg_pix))
+            if bar_std > 36.0 or bar_med > hi_g + 6.0:
                 continue
 
             # Local edge-contrast verification: a true shaded table stripe must have crisp step contrast
-            # (>= 16 gray levels darker than the adjacent white strip immediately above OR below it!)
-            # This completely eliminates gradual scanner illumination vignette & page-gutter shadows!
+            # (>= 16 gray levels darker than the adjacent white strip immediately above OR below it,
+            # or >= 24 gray levels when textured/higher-variance `std > 25` — rejects p-37 binding shadows
+            # while keeping p-76 shaded bands with step contrast ~40!)
             adj_samples = []
             if by >= 6:
                 above_g = body_gray[max(0, by - 10) : max(0, by - 2), bx : bx + bw]
@@ -109,7 +117,8 @@ class GreyBandTableStrategy:
                 bp = below_g[below_g >= 105]
                 if bp.size >= 15:
                     adj_samples.append(float(np.median(bp)))
-            if not adj_samples or (max(adj_samples) - bar_med) < 15.0:
+            min_step = 24.0 if bar_std > 25.0 else 16.0
+            if not adj_samples or (max(adj_samples) - bar_med) < min_step:
                 continue
 
             bars.append([bx, by, bx + bw, by + bh])
@@ -117,18 +126,22 @@ class GreyBandTableStrategy:
         if not bars:
             return []
 
-        # 3. Group stacked horizontal bars with aligned X-extents & periodic row gaps
+        # 3. Group stacked horizontal bars with aligned X-extents & adaptive periodic row gaps
+        # (A 5-row shaded band ~85px tall alternates with a ~85px unshaded band, so adapt max_row_gap to bar height!)
         bars.sort(key=lambda b: b[1])
         groups: list[list[list[int]]] = []
-        max_row_gap = max(36, int(h * 0.075))
+        base_max_gap = max(44, int(h * 0.085))
         for bar in bars:
             placed = False
             for grp in groups:
                 last = grp[-1]
+                last_h = max(1, last[3] - last[1])
+                bar_h = max(1, bar[3] - bar[1])
+                adaptive_gap = min(int(h * 0.145), max(base_max_gap, int(max(last_h, bar_h) * 1.45)))
                 x_ov = max(0, min(bar[2], last[2]) - max(bar[0], last[0]))
                 x_union = max(1, max(bar[2], last[2]) - min(bar[0], last[0]))
                 gap_y = bar[1] - last[3]
-                if (x_ov / float(x_union)) >= 0.72 and -4 <= gap_y <= max_row_gap:
+                if (x_ov / float(x_union)) >= 0.72 and -4 <= gap_y <= adaptive_gap:
                     grp.append(bar)
                     placed = True
                     break
@@ -199,6 +212,119 @@ class GreyBandTableStrategy:
             table_boxes.append([int(gx1), int(gy1), int(gx2), int(gy2)])
 
         return table_boxes
+
+
+# ======================================================================
+# Strategy 1b: Stacked Horizontal-Rule Table Detector (Unshaded Ruled Matrices like DMG p-77!)
+# ======================================================================
+class RuledTableStrategy:
+    """
+    Detects unshaded full-width (or column-width) horizontally ruled tables (e.g., DMG p-77
+    `IV.A. PSIONIC VS. PSIONIC IN MENTAL COMBAT`) from >=3 stacked aligned horizontal ruling
+    lines in `global_lines`, so `ZoneColumnStrategy` NEVER slices wide ruled tables down an
+    internal column gap!
+    """
+
+    name = "ruled_tables"
+
+    def detect(self, body_mask: np.ndarray, global_lines: list[dict[str, Any]]) -> list[list[int]]:
+        h, w = body_mask.shape
+        if not global_lines or h < 60 or w < 120:
+            return []
+
+        hlines: list[list[int]] = []
+        for gl in global_lines:
+            if gl.get("axis") != "horizontal" and gl.get("type") != "h_line":
+                continue
+            bb = gl.get("bbox")
+            if not bb or len(bb) < 4:
+                continue
+            x1, y1, x2, y2 = [int(v) for v in bb]
+            if (x2 - x1) >= int(w * 0.45):
+                hlines.append([x1, y1, x2, y2])
+
+        if len(hlines) < 3:
+            return []
+
+        hlines.sort(key=lambda b: b[1])
+        groups: list[list[list[int]]] = []
+        max_rule_gap = max(95, int(h * 0.16))
+        for ln in hlines:
+            placed = False
+            for grp in groups:
+                last = grp[-1]
+                x_ov = max(0, min(ln[2], last[2]) - max(ln[0], last[0]))
+                x_un = max(1, max(ln[2], last[2]) - min(ln[0], last[0]))
+                gap_y = ln[1] - last[3]
+                if (x_ov / float(x_un)) >= 0.72 and 8 <= gap_y <= max_rule_gap:
+                    grp.append(ln)
+                    placed = True
+                    break
+            if not placed:
+                groups.append([ln])
+
+        out: list[list[int]] = []
+        for grp in groups:
+            if len(grp) < 3:
+                continue
+            gx1 = min(b[0] for b in grp)
+            gy1 = min(b[1] for b in grp)
+            gx2 = max(b[2] for b in grp)
+            gy2 = max(b[3] for b in grp)
+            # Estimate typical band height between consecutive rules
+            spacings = [grp[i + 1][1] - grp[i][3] for i in range(len(grp) - 1)]
+            med_sp = int(np.median(spacings)) if spacings else 40
+
+            # Expand upward to absorb column headers + unshaded top group above rule 0 (e.g. DMG p-77),
+            # stopping cleanly at a blank gap >= 12px so Table Titles (`IV.A. PSIONIC...`) stay `header`!
+            top_scan = max(0, gy1 - min(int(h * 0.16), max(55, int(med_sp * 1.75))))
+            if top_scan < gy1:
+                hp = np.mean(body_mask[top_scan:gy1, gx1:gx2], axis=1)
+                ink_rows = np.where(hp > 0.006)[0]
+                if len(ink_rows) > 0:
+                    last_ink = int(ink_rows[-1])
+                    if (gy1 - (top_scan + last_ink)) <= 14:
+                        cur_top = last_ink
+                        blank_run = 0
+                        for r in range(last_ink, -1, -1):
+                            if hp[r] <= 0.003:
+                                blank_run += 1
+                                if blank_run >= 12:
+                                    break
+                            else:
+                                blank_run = 0
+                                cur_top = r
+                        gy1 = max(0, top_scan + cur_top - 2)
+
+            # Expand downward to absorb final row-group below bottom rule, stopping at blank gap >= 12px
+            bot_scan = min(h, gy2 + min(int(h * 0.14), max(45, int(med_sp * 1.25))))
+            if bot_scan > gy2:
+                hp = np.mean(body_mask[gy2:bot_scan, gx1:gx2], axis=1)
+                ink_rows = np.where(hp > 0.006)[0]
+                if len(ink_rows) > 0:
+                    first_ink = int(ink_rows[0])
+                    if first_ink <= 14:
+                        cur_bot = first_ink
+                        blank_run = 0
+                        for r in range(first_ink, len(hp)):
+                            if hp[r] <= 0.003:
+                                blank_run += 1
+                                if blank_run >= 12:
+                                    break
+                            else:
+                                blank_run = 0
+                                cur_bot = r
+                        gy2 = min(h, gy2 + cur_bot + 3)
+
+            # Tighten X to ink inside band
+            sub = body_mask[gy1:gy2, max(0, gx1 - 12) : min(w, gx2 + 12)]
+            if np.any(sub):
+                _, xs = np.where(sub)
+                bx = max(0, gx1 - 12)
+                gx1 = max(0, min(gx1, bx + int(xs.min()) - 2))
+                gx2 = min(w, max(gx2, bx + int(xs.max()) + 3))
+            out.append([int(gx1), int(gy1), int(gx2), int(gy2)])
+        return out
 
 
 # ======================================================================
@@ -1125,6 +1251,7 @@ class TableStrategyPipeline:
 
     DEFAULT_STRATEGIES = (
         "grey_bands",
+        "ruled_tables",
         "zone_columns",
         "small_block_matrix",
         "column_holes",
@@ -1136,6 +1263,7 @@ class TableStrategyPipeline:
     def __init__(self, enabled_strategies: Optional[tuple[str, ...]] = None):
         self.enabled = set(enabled_strategies or self.DEFAULT_STRATEGIES)
         self.grey_bands = GreyBandTableStrategy()
+        self.ruled_tables = RuledTableStrategy()
         self.zone_columns = ZoneColumnStrategy()
         self.small_block_matrix = SmallBlockMatrixStrategy()
         self.column_holes = ColumnHoleTableStrategy()
@@ -1147,6 +1275,11 @@ class TableStrategyPipeline:
         if "grey_bands" not in self.enabled:
             return []
         return self.grey_bands.detect(body_mask, body_gray)
+
+    def detect_ruled_tables(self, body_mask: np.ndarray, global_lines: list[dict[str, Any]]) -> list[list[int]]:
+        if "ruled_tables" not in self.enabled:
+            return []
+        return self.ruled_tables.detect(body_mask, global_lines)
 
     def build_zones(
         self,

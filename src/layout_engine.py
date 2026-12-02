@@ -215,6 +215,20 @@ class HybridLayoutEngine:
         # 6. Semantic Line Crawler + Texture Filter (port of xycut.htm, skipping protected art)
         global_lines, xy_mask = self._extract_and_erase_lines(body_mask, art_boxes)
 
+        # Strategy 1b: Detect unshaded horizontally ruled tables (e.g. DMG p-77 Psionic Combat Matrix)
+        # from >=3 stacked global ruling lines and merge into protected `shaded_table_boxes`!
+        if body_rotation_deg == 0 and global_lines:
+            ruled_table_boxes = self.strategy_pipeline.detect_ruled_tables(body_mask, global_lines)
+            for rtb in ruled_table_boxes:
+                # Skip if already mostly covered by a detected grey-band table
+                r_area = max(1, (rtb[2] - rtb[0]) * (rtb[3] - rtb[1]))
+                already = any(
+                    max(0, min(rtb[2], sb[2]) - max(rtb[0], sb[0])) * max(0, min(rtb[3], sb[3]) - max(rtb[1], sb[1])) / float(r_area) > 0.55
+                    for sb in shaded_table_boxes
+                )
+                if not already:
+                    shaded_table_boxes.append(rtb)
+
         # 7. Adaptive Recursive XY-Cut with Depth-0 Center-Gutter Anchor
         # Scale gutter thresholds to body working coordinates
         ref_scale = work_w / 1000.0
@@ -641,7 +655,19 @@ class HybridLayoutEngine:
         table bands (e.g., Player's Handbook alternating-row tables) into `shaded_table_boxes`.
         """
         h, w = body_mask.shape
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(body_mask, connectivity=8)
+        # On normal text/table pages (<28% ink — never dark dungeon maps like DMG p-96!), erase ONLY
+        # thin (<=4px) horizontal/vertical table ruling lines BEFORE art-seed CC analysis so a 1-2px
+        # horizontal table rule touching a single text row (DMG p-77) never fuses into a fake `illustration`!
+        if float(np.mean(body_mask)) < 0.28:
+            thick_blob = cv2.morphologyEx(body_mask, cv2.MORPH_OPEN, np.ones((6, 6), np.uint8))
+            h_line_raw = cv2.morphologyEx(body_mask, cv2.MORPH_OPEN, np.ones((1, max(60, int(w * 0.14))), np.uint8))
+            v_line_raw = cv2.morphologyEx(body_mask, cv2.MORPH_OPEN, np.ones((max(60, int(h * 0.10)), 1), np.uint8))
+            h_thin = cv2.dilate(((h_line_raw > 0) & (thick_blob == 0)).astype(np.uint8), np.ones((3, 1), np.uint8), iterations=1)
+            v_thin = cv2.dilate(((v_line_raw > 0) & (thick_blob == 0)).astype(np.uint8), np.ones((1, 3), np.uint8), iterations=1)
+            art_scan_mask = ((body_mask > 0) & (h_thin == 0) & (v_thin == 0)).astype(np.uint8)
+        else:
+            art_scan_mask = body_mask
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(art_scan_mask, connectivity=8)
 
         seed_mask = np.zeros_like(body_mask)
         shaded_boxes: list[list[int]] = []
@@ -655,10 +681,14 @@ class HybridLayoutEngine:
                 continue
 
             # Detect light-grey shaded table row bands (wide uniform light-grey strips with dark text on top)
+            # Measure non-text pixels (`>= 105`) and dark ink fraction (`< 105`) so 3-6 row shaded tables
+            # (DMG p-76 Assassins / Monsters / Undead, PHB p-20) NEVER become `illustration`!
             fill_ratio = area / float(max(1, cw * ch))
-            if body_gray is not None and cw > w * 0.35 and fill_ratio > 0.60:
-                comp_pixels = body_gray[cy : cy + ch, cx : cx + cw][labels[cy : cy + ch, cx : cx + cw] == lbl]
-                if comp_pixels.size > 0 and float(np.median(comp_pixels)) > 155.0:
+            if body_gray is not None and cw > w * 0.28 and ch <= int(h * 0.15) and fill_ratio > 0.42:
+                roi_g = body_gray[cy : cy + ch, cx : cx + cw]
+                bg_pix = roi_g[roi_g >= 105]
+                dark_frac = float(np.mean(roi_g < 105))
+                if bg_pix.size >= 25 and float(np.median(bg_pix)) > 140.0 and float(np.std(bg_pix)) < 42.0 and dark_frac < 0.15:
                     shaded_boxes.append([int(cx), int(cy), int(cx + cw), int(cy + ch)])
                     continue
 
@@ -889,7 +919,7 @@ class HybridLayoutEngine:
                         role = "table"
                         break
             if role is None:
-                role = self._classify_leaf_role(orig_body_mask, [x, y, x + rw, y + rh], density, w, h)
+                role = self._classify_leaf_role(orig_body_mask, [x, y, x + rw, y + rh], density, w, h, body_gray=body_gray)
             return {
                 "type": "leaf",
                 "role": role,
@@ -1182,7 +1212,41 @@ class HybridLayoutEngine:
             shaded_table_boxes=shaded_table_boxes,
         )
         leaves = self.strategy_pipeline.post_process_leaves(leaves, ctx)
-        return leaves, groups
+        # Deduplicate near-identical leaf boxes (IoU > 0.85) AND redundant inner same-role fragments
+        # (e.g. a small table chunk 100% contained inside its full table box!)
+        dedup_leaves: list[dict[str, Any]] = []
+        # Sort larger areas first when checking containment so outer container always wins,
+        # while preserving original reading order!
+        drop_idx: set[int] = set()
+        for i, la in enumerate(leaves):
+            if i in drop_idx:
+                continue
+            a = la["bbox"]
+            aa = max(1, (a[2] - a[0]) * (a[3] - a[1]))
+            for j, lb in enumerate(leaves):
+                if j <= i or j in drop_idx:
+                    continue
+                b = lb["bbox"]
+                ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+                ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+                if ix2 > ix1 and iy2 > iy1:
+                    inter = (ix2 - ix1) * (iy2 - iy1)
+                    ba = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+                    iou = inter / float(aa + ba - inter)
+                    if iou > 0.85:
+                        drop_idx.add(j if aa >= ba else i)
+                        if i in drop_idx:
+                            break
+                    elif la.get("role") == lb.get("role") and inter / float(min(aa, ba)) > 0.85:
+                        # Drop the smaller redundant inner same-role fragment!
+                        if aa >= ba:
+                            drop_idx.add(j)
+                        else:
+                            drop_idx.add(i)
+                            break
+        dedup_leaves = [lf for idx_k, lf in enumerate(leaves) if idx_k not in drop_idx]
+
+        return dedup_leaves, groups
 
     def _is_split_borderless_table(
         self, body_mask: np.ndarray, children: list[dict], page_w: int
@@ -1322,7 +1386,13 @@ class HybridLayoutEngine:
     # Role Classification & Caption/Title Linking
     # ------------------------------------------------------------------
     def _classify_leaf_role(
-        self, body_mask: np.ndarray, bbox: list[int], density: float, page_w: int, page_h: int
+        self,
+        body_mask: np.ndarray,
+        bbox: list[int],
+        density: float,
+        page_w: int,
+        page_h: int,
+        body_gray: Optional[np.ndarray] = None,
     ) -> str:
         x1, y1, x2, y2 = bbox
         bw, bh = x2 - x1, y2 - y1
@@ -1334,8 +1404,15 @@ class HybridLayoutEngine:
         if is_centered_title or is_compact_header:
             return "header"
 
-        # Very dense non-text graphic fallback
+        # Very dense non-text graphic fallback — NEVER misclassify a uniform light-grey shaded table band as `illustration`!
         if density > 0.55 and bh > int(page_h * 0.05):
+            if body_gray is not None and bw >= int(page_w * 0.28):
+                roi_g = body_gray[y1:y2, x1:x2]
+                if roi_g.size > 0:
+                    bg_pix = roi_g[roi_g >= 105]
+                    dark_frac = float(np.mean(roi_g < 105))
+                    if bg_pix.size >= 25 and float(np.median(bg_pix)) > 140.0 and float(np.std(bg_pix)) < 42.0 and dark_frac < 0.15:
+                        return "table"
             return "illustration"
 
         # Narrow short list/legend block (e.g., "r. = rounds, h. = hours, d. = days")
