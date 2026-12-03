@@ -1,0 +1,296 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://upir-spec.org/schemas/v1.0/page.schema.json",
+  "title": "Universal Page Intermediate Representation (UPIR)",
+  "description": "A multi-layered declarative specification for describing page content, semantic taxonomy, rhetorical intent, multi-path reading flows, and spatial geometry for cross-format transcoding.",
+  "type": "object",
+  "required": ["upir_version", "metadata", "nodes", "flows"],
+  "additionalProperties": false,
+  "properties": {
+    "upir_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+(\\.\\d+)?$",
+      "description": "Semantic version of the UPIR specification."
+    },
+    "metadata": {
+      "type": "object",
+      "required": ["page_id", "locale"],
+      "properties": {
+        "page_id": { "type": "string" },
+        "document_title": { "type": "string" },
+        "page_number": { "type": "integer", "minimum": 1 },
+        "locale": { "type": "string", "description": "BCP 47 language tag (e.g., en-US, ar-SA)." },
+        "reading_direction": { "type": "string", "enum": ["ltr", "rtl", "ttb"], "default": "ltr" }
+      }
+    },
+    "canvas": {
+      "type": "object",
+      "description": "Optional spatial coordinate system used when fixed or responsive layout reconstruction is required.",
+      "required": ["coordinate_unit", "width", "height"],
+      "properties": {
+        "coordinate_unit": { "type": "string", "enum": ["pt", "px", "mm", "percent", "grid"] },
+        "width": { "type": "number", "exclusiveMinimum": 0 },
+        "height": { "type": "number", "exclusiveMinimum": 0 },
+        "grid_system": {
+          "type": "object",
+          "properties": {
+            "columns": { "type": "integer", "minimum": 1 },
+            "rows": { "type": "integer", "minimum": 1 },
+            "gutter": { "type": "number", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Atomic or composite content blocks decoupled from reading order.",
+      "items": { "$ref": "#/$defs/ContentNode" }
+    },
+    "rhetorical_graph": {
+      "type": "array",
+      "description": "Directed edges defining semantic and argumentative relationships between nodes.",
+      "items": { "$ref": "#/$defs/RhetoricalEdge" }
+    },
+    "flows": {
+      "type": "object",
+      "description": "Named reading sequences tailored to different consumption modes (e.g., primary, skim, audio).",
+      "required": ["primary"],
+      "additionalProperties": { "$ref": "#/$defs/ReadingFlow" },
+      "properties": {
+        "primary": { "$ref": "#/$defs/ReadingFlow" }
+      }
+    }
+  },
+  "$defs": {
+    "ContentNode": {
+      "type": "object",
+      "required": ["id", "content_type", "intent", "payload"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique identifier referenced by flows, rhetorical edges, and parent containers."
+        },
+        "content_type": {
+          "type": "string",
+          "enum": [
+            "headline",
+            "subheadline",
+            "prose",
+            "list",
+            "data_table",
+            "pull_quote",
+            "callout_stat",
+            "callout_warning",
+            "figure_raster",
+            "figure_vector",
+            "caption",
+            "footnote",
+            "marginalia",
+            "equation",
+            "code_block",
+            "navigation_chrome",
+            "header_footer",
+            "decorative"
+          ]
+        },
+        "intent": {
+          "type": "object",
+          "required": ["communicative_act"],
+          "properties": {
+            "communicative_act": {
+              "type": "string",
+              "enum": [
+                "hook",
+                "summarize",
+                "assert_claim",
+                "elaborate",
+                "provide_evidence",
+                "instruct",
+                "warn_or_disclaim",
+                "cite_source",
+                "navigate",
+                "ornament"
+              ]
+            },
+            "importance": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 1.0,
+              "description": "Normalized salience score (1.0 = critical core content, 0.0 = disposable chrome)."
+            },
+            "transcode_hints": {
+              "type": "object",
+              "properties": {
+                "skippable_in_audio": { "type": "boolean", "default": false },
+                "require_alt_description": { "type": "boolean", "default": false },
+                "keep_with_next": { "type": "boolean", "default": false }
+              }
+            }
+          }
+        },
+        "payload": {
+          "type": "object",
+          "description": "Modality-specific raw content representation.",
+          "required": ["format"],
+          "properties": {
+            "format": {
+              "type": "string",
+              "enum": ["plain_text", "rich_spans", "tabular", "asset_ref", "latex", "composite"]
+            },
+            "text": { "type": "string" },
+            "spans": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                  "text": { "type": "string" },
+                  "marks": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": ["bold", "italic", "code", "superscript", "subscript", "link"] }
+                  },
+                  "href": { "type": "string", "format": "uri-reference" }
+                }
+              }
+            },
+            "table_data": {
+              "type": "object",
+              "required": ["headers", "rows"],
+              "properties": {
+                "headers": { "type": "array", "items": { "type": "string" } },
+                "rows": { "type": "array", "items": { "type": "array", "items": { "type": ["string", "number", "null"] } } }
+              }
+            },
+            "asset": {
+              "type": "object",
+              "required": ["uri", "alt_text"],
+              "properties": {
+                "uri": { "type": "string", "format": "uri-reference" },
+                "mime_type": { "type": "string" },
+                "alt_text": { "type": "string" },
+                "long_description": { "type": "string" }
+              }
+            },
+            "children": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Ordered list of child node IDs when format is 'composite'."
+            }
+          }
+        },
+        "layout": {
+          "$ref": "#/$defs/LayoutBox"
+        }
+      }
+    },
+    "LayoutBox": {
+      "type": "object",
+      "description": "Spatial and typographic constraints for visual rendering engines.",
+      "properties": {
+        "bbox": {
+          "type": "object",
+          "required": ["x", "y", "w", "h"],
+          "properties": {
+            "x": { "type": "number" },
+            "y": { "type": "number" },
+            "w": { "type": "number", "minimum": 0 },
+            "h": { "type": "number", "minimum": 0 }
+          }
+        },
+        "grid_placement": {
+          "type": "object",
+          "properties": {
+            "col_start": { "type": "integer", "minimum": 1 },
+            "col_end": { "type": "integer", "minimum": 1 },
+            "row_start": { "type": "integer", "minimum": 1 },
+            "row_end": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "z_index": { "type": "integer", "default": 0 },
+        "typography": {
+          "type": "object",
+          "properties": {
+            "font_family": { "type": "string" },
+            "font_size": { "type": "number" },
+            "font_weight": { "type": ["integer", "string"] },
+            "line_height": { "type": "number" },
+            "text_align": { "type": "string", "enum": ["left", "right", "center", "justify"] }
+          }
+        },
+        "visual_style": {
+          "type": "object",
+          "properties": {
+            "background_color": { "type": "string" },
+            "foreground_color": { "type": "string" },
+            "border_token": { "type": "string" },
+            "padding": { "type": "number" }
+          }
+        }
+      }
+    },
+    "RhetoricalEdge": {
+      "type": "object",
+      "required": ["source_id", "target_id", "relation"],
+      "additionalProperties": false,
+      "properties": {
+        "source_id": { "type": "string" },
+        "target_id": { "type": "string" },
+        "relation": {
+          "type": "string",
+          "enum": [
+            "substantiates",
+            "elaborates_on",
+            "contradicts",
+            "summarizes",
+            "illustrates",
+            "captions",
+            "cites",
+            "defines_term_in"
+          ]
+        }
+      }
+    },
+    "ReadingFlow": {
+      "type": "object",
+      "required": ["steps"],
+      "additionalProperties": false,
+      "properties": {
+        "description": { "type": "string" },
+        "target_modality": {
+          "type": "string",
+          "enum": ["visual_print", "visual_reflow", "audio_tts", "braille", "llm_context"]
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["node_id"],
+            "properties": {
+              "node_id": { "type": "string" },
+              "transition_cue": {
+                "type": "string",
+                "description": "Optional verbal or visual bridge injected when transcoding non-linear jumps (e.g., 'Sidebar note:')."
+              },
+              "branch_options": {
+                "type": "array",
+                "description": "Non-linear detours (e.g., footnotes or expandable tangents) available at this step.",
+                "items": {
+                  "type": "object",
+                  "required": ["trigger_label", "target_node_id", "return_to_main"],
+                  "properties": {
+                    "trigger_label": { "type": "string" },
+                    "target_node_id": { "type": "string" },
+                    "return_to_main": { "type": "boolean", "default": true }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

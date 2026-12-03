@@ -8,10 +8,10 @@ Building a local, autonomous AI Dungeon Master that learns and adjudicates table
 
 ## Dual-Engine Architecture
 
-1. **Engine 1 — Document Ingestion Studio & Semantic Rules Graph *(Implemented & Runnable)*:**
-   Converts scanned PDF manuals into clean, flowing Markdown + cropped visual assets (`.webp`) + Graphviz DOT diagrams + FSM/cell-grid maps + structured Markdown/JSON tables, then indexes intent-level semantic chunks into a **768-d vector + FTS5 + NetworkX Knowledge Graph** (`knowledge/dnd_rules.db`).
-2. **Engine 2 — AI DM Runtime *(Roadmap)*:**
-   A multi-agent Finite State Machine (`SCENE_PHASE -> INTENT_EXTRACTION -> MECHANICS_RESOLUTION -> STATE_UPDATE -> NARRATIVE_GENERATION`) backed by Engine 1's rules graph and dynamic tool registry.
+1. **Engine 1 — Document Ingestion Studio, Semantic Rules Graph & `/chat` Workbench *(Implemented & Runnable)*:**
+   Converts scanned PDF manuals into clean, flowing Canonical Page Markdown + cropped visual assets (`.webp`) + Graphviz DOT diagrams + `BoardSpec` FSM/cell-grid maps + structured Markdown/JSON tables, indexes them into a **768-d vector + FTS5 + NetworkX Knowledge Graph** (`knowledge/dnd_rules.db`), publishes a Stage 3 **Pageless Manual** (`/reader`) + **2D/3D Graph Explorers** (`/graph`, `/graph3d`), and serves a **10-Page `gemma4` Multi-Shot Rules Chat** (`/chat`).
+2. **Engine 2 — Deterministic-First AI DM Runtime & Open AGI Ecosystem *(Specified in `docs/MASTER_SPEC.md`)*:**
+   A deterministic Python Orchestrator + 5-State FSM featuring universal **5W+H + Theme/Metanym Graph Sifting & Clustering**, **Player Helper**, **Story/Scene/Mechanic/Living NPC Agents**, system-updated **Virtual Character Sheets** (PCs with cross-campaign history + ephemeral NPC sheets/dossiers/progress notes), **Public + Private DM Whisper Channels**, **Spoiler-Safe Citations**, **Fog-of-War Explorable Maps**, and **External AGI Player REST/SSE + MCP/Skill interoperability**.
 
 ---
 
@@ -57,10 +57,11 @@ python -m unittest discover -s tests -v
 
 ## Repository Structure
 
-* **`src/`** — Core Engine 1 pipeline (`pdf_loader.py`, `layout_engine.py`, `prereader.py`, `book_cursor.py`, `semantic_index.py`, `metanyms.json`, `ingest.py`).
-* **`server.py` & `tools/studio.html`** — FastAPI backend & zero-CDN Ingestion Studio web interface.
-* **`tests/`** — Copyright-free unit & API regression suite (+ opt-in local BYOB golden page tests).
-* **`docs/`** — Engineering [SPEC.md](docs/SPEC.md) (including ADRs & parallelization roadmap), [MANUAL.md](docs/MANUAL.md), and [VERSION_HISTORY.md](docs/VERSION_HISTORY.md).
+* **`src/`** — Core Engine 1 & Rules Chat pipeline (`pdf_loader.py`, `layout_engine.py`, `prereader.py`, `book_cursor.py`, `qa_agents.py`, `rationalizer.py`, `semantic_index.py`, `book_compositor.py`, `book_summarizer.py`, `rules_chat.py`, `metanyms.json`, `ingest.py`).
+* **`server.py` & `tools/`** — FastAPI backend & zero-CDN web views (`studio.html`, `reader.html`, `graph_2d.html`, `graph_3d.html`, `chat.html`).
+* **`tests/`** — Copyright-free unit, API & 5-view Playwright smoke regression suite (+ opt-in local BYOB golden page tests).
+* **`docs/`** — Authoritative unified [MASTER_SPEC.md](docs/MASTER_SPEC.md) (Engine 1 + Engine 2 + ADRs 001–010), [MANUAL.md](docs/MANUAL.md) (Live Operator Guide + Engine 2 UX Wireframe Mocks + External AGI Quickstart), and [VERSION_HISTORY.md](docs/VERSION_HISTORY.md).
+* **`turf/`** — Archived superseded v1 specs (`SPEC_v1_engine1.md`, `MANUAL_v1.md`) and early July 2026 design drafts.
 * **`Experiments/`** — Preserved historical research prototypes (`docling`, `layout_parser`, `mold`, `rescale`, `xycut`, `semantic_graph_visualizer.htm`).
 
 ---
