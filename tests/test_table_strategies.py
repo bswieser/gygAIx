@@ -587,6 +587,51 @@ class TestTableStrategiesAndRationalizer(unittest.TestCase):
                 self.assertEqual(data["protected_count"], 3)
                 self.assertEqual(data["refreshable_count"], 1)
 
+    def test_grey_band_strategy_rejects_antialiased_prose_and_masks_dark_art(self):
+        # 1. Anti-aliased prose lines on white paper (bh=7px, alternating dark text & white word spaces)
+        # must NEVER trigger GreyBandTableStrategy (regression guard for DMG p-32, p-54, p-69!).
+        gray = np.full((600, 800), 254, dtype=np.uint8)
+        ink = np.zeros((600, 800), dtype=np.uint8)
+        for y0 in range(40, 480, 14):
+            for cx in range(35, 370, 18):
+                gray[y0 : y0 + 7, cx : cx + 10] = 200  # anti-aliased glyph halo
+                gray[y0 + 1 : y0 + 6, cx + 2 : cx + 8] = 60  # dark stroke
+                ink[y0 + 1 : y0 + 6, cx + 2 : cx + 8] = 1
+        self.assertEqual(GreyBandTableStrategy().detect(ink, gray), [])
+
+        # 2. Left-column grey shaded table next to a dark pen-and-ink illustration on the right
+        # must NOT bridge across the column gutter into the illustration (DMG p-177 / p-187 guard!).
+        gray2 = np.full((600, 800), 254, dtype=np.uint8)
+        ink2 = np.zeros((600, 800), dtype=np.uint8)
+        for y0 in (80, 160, 240):
+            gray2[y0 : y0 + 36, 20:380] = 212
+            ink2[y0 + 8 : y0 + 16, 40:340:30] = 1
+            # Unshaded alternating rows between shaded bands
+            if y0 < 240:
+                ink2[y0 + 44 : y0 + 52, 40:340:25] = 1
+                ink2[y0 + 60 : y0 + 68, 40:340:25] = 1
+        # Dark hatched illustration in right column (x=420..760)
+        gray2[60:320, 420:760] = 215
+        gray2[60:320:3, 420:760] = 35
+        ink2[60:320:3, 420:760] = 1
+        boxes = GreyBandTableStrategy().detect(ink2, gray2, art_boxes=[[420, 60, 760, 320]])
+        self.assertEqual(len(boxes), 1)
+        self.assertLessEqual(boxes[0][2], 410)  # Stopped cleanly before right-column art!
+
+    def test_clean_ocr_response_repairs_truncated_html_table(self):
+        from src.book_cursor import DivideAndConquerDecoder
+
+        raw = (
+            "<table><thead><tr><th>Creature</th><th>Plain</th><th>Forest</th></tr></thead>"
+            "<tbody><tr><td>Wolf</td><td>91-00</td><td>86-95</td></tr>"
+            "<tr><td>Yeti</td><td>—</td><td>—</td"
+        )
+        cleaned = DivideAndConquerDecoder._clean_ocr_response(raw)
+        self.assertNotIn("<", cleaned)
+        self.assertIn("| Creature | Plain | Forest |", cleaned)
+        self.assertIn("| Wolf | 91-00 | 86-95 |", cleaned)
+        self.assertIn("| Yeti | — | — |", cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()

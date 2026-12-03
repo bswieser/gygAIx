@@ -59,6 +59,9 @@ def _looks_like_prose_not_table(text: str) -> bool:
     t = (text or "").strip()
     if "|" in t or _PLACEHOLDER_PAT.search(t) or len(t) < 35:
         return False
+    # Never misclassify a truncated/mashed HTML table (containing `<` or repeated em-dash table cells `——`) as prose!
+    if "<" in t or "——" in t or t.count("—") >= 4:
+        return False
     words = re.findall(r"[A-Za-z]{2,}", t)
     if len(words) < 7:
         return False

@@ -193,7 +193,7 @@ class HybridLayoutEngine:
         if body_rotation_deg == 0:
             art_boxes, _legacy_shaded = self._detect_illustrations(body_mask, body_gray)
             # Strategy 1 (Raw Grayscale Band Detector with local edge-contrast check — replaces naive binary check!)
-            shaded_table_boxes = self.strategy_pipeline.detect_shaded_tables(body_mask, body_gray)
+            shaded_table_boxes = self.strategy_pipeline.detect_shaded_tables(body_mask, body_gray, art_boxes=art_boxes)
             # Never let a detected shaded table also register as an illustration
             if shaded_table_boxes and art_boxes:
                 clean_art = []

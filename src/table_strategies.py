@@ -44,7 +44,12 @@ class GreyBandTableStrategy:
 
     name = "grey_bands"
 
-    def detect(self, body_mask: np.ndarray, body_gray: Optional[np.ndarray]) -> list[list[int]]:
+    def detect(
+        self,
+        body_mask: np.ndarray,
+        body_gray: Optional[np.ndarray],
+        art_boxes: Optional[list[list[int]]] = None,
+    ) -> list[list[int]]:
         if body_gray is None or body_gray.size == 0:
             return []
         h, w = body_gray.shape
@@ -57,7 +62,7 @@ class GreyBandTableStrategy:
             return []
 
         # Light-grey band pixels: meaningfully darker than paper white (at least 20 gray levels;
-        # crisp step-contrast check below eliminates gradual scanner vignette/show-through!), brighter than text ink.
+        # crisp step-contrast + near-white rejection below eliminate anti-aliased prose & vignette!), brighter than text ink.
         lo_g = max(105.0, p_white - 105.0)
         hi_g = p_white - 20.0
         if hi_g <= lo_g + 10.0:
@@ -67,8 +72,25 @@ class GreyBandTableStrategy:
         if float(np.mean(shade)) < 0.006:
             return []
 
-        # 1. Close horizontally over dark text strokes sitting inside the grey bar
-        close_w = max(24, int(w * 0.045))
+        # Mask out confirmed dark pen-and-ink illustrations so adjacent grey table bands NEVER bridge
+        # across a column gutter into hatched artwork (e.g., DMG p-177 bats, p-187 satyr), while
+        # still allowing falsely-seeded low-ink shaded tables (p-76) to be detected and reclaimed!
+        if art_boxes:
+            for ab in art_boxes:
+                ax1, ay1 = max(0, int(ab[0])), max(0, int(ab[1]))
+                ax2, ay2 = min(w, int(ab[2])), min(h, int(ab[3]))
+                if ax2 - ax1 < 20 or ay2 - ay1 < 20:
+                    continue
+                roi_a = body_gray[ay1:ay2, ax1:ax2]
+                dark_a = float(np.mean(roi_a < 105))
+                shade_a = float(np.mean(shade[ay1:ay2, ax1:ax2]))
+                if dark_a >= 0.16 and shade_a < 0.45:
+                    shade[ay1:ay2, ax1:ax2] = 0
+
+        # 1. Close horizontally over dark text strokes sitting inside the grey bar.
+        # Keep kernel narrower than a 2-column page gutter (~30-42px at 800w) so left-column
+        # shaded tables NEVER bridge into right-column tables or artwork (fixes DMG p-177, p-179, p-187!).
+        close_w = max(20, int(w * 0.028))
         closed = cv2.morphologyEx(shade, cv2.MORPH_CLOSE, np.ones((3, close_w), np.uint8))
 
         # 2. Open with a wide horizontal bar -> erases small hatching/art noise, keeps true table bands!
@@ -80,18 +102,29 @@ class GreyBandTableStrategy:
         for cid in range(1, n_cc):
             bx, by, bw, bh, area = [int(v) for v in stats[cid]]
             # A printed shaded row band is 1-6 text rows tall (<= 13.5% of page height, e.g. 5-row Psionic/Undead matrices!)
-            if bw < int(w * 0.28) or bh < 6 or bh > int(h * 0.135):
+            if bw < int(w * 0.28) or bh < 7 or bh > int(h * 0.135):
                 continue
             fill = area / float(max(1, bw * bh))
             if fill < 0.65:
                 continue
-            # Homogeneity check on non-text-ink pixels (`gray >= 105`) inside the bar so dark-grey
-            # bands (e.g. PHB p-20 gray=162 that Otsu binarized into body_mask) still measure cleanly!
-            # Raw un-dilated shade check: at least 45% of pixels in the bar must genuinely be
-            # grey-band shading (completely rejects unshaded white-paper prose text halos like p-77 #1/#12!)
-            raw_shade_frac = float(np.mean(shade[by : by + bh, bx : bx + bw]))
-            if raw_shade_frac < 0.45:
-                continue
+            # Evaluate shade purity on the inner 84% horizontal span (ignores minor white page margin at edge).
+            # Anti-aliased single-line prose (e.g. DMG p-32, p-69 at 800w) has bh=6..8, raw_sh=0.54..0.63,
+            # near_white_frac=0.18..0.34, and p75=236..245; true shaded table bands have raw_sh=0.72..0.90,
+            # near_white_frac<=0.12, and p75<=hi_g+4!
+            pad_x = max(0, int(bw * 0.08))
+            ix1 = bx + pad_x
+            ix2 = max(ix1 + 10, bx + bw - pad_x)
+            inner_g = body_gray[by : by + bh, ix1:ix2]
+            inner_sh = float(np.mean(shade[by : by + bh, ix1:ix2]))
+            near_white_frac = float(np.mean(inner_g >= (p_white - 12.0)))
+            p75_inner = float(np.percentile(inner_g, 75))
+            if bh < 10:
+                if inner_sh < 0.72 or near_white_frac > 0.13 or p75_inner > hi_g + 2.0:
+                    continue
+            else:
+                if inner_sh < 0.60 or near_white_frac > 0.16 or p75_inner > hi_g + 6.0:
+                    continue
+
             roi_g = body_gray[by : by + bh, bx : bx + bw]
             bg_pix = roi_g[roi_g >= 105]
             dark_frac = float(np.mean(roi_g < 105))
@@ -99,7 +132,7 @@ class GreyBandTableStrategy:
                 continue
             bar_med = float(np.median(bg_pix))
             bar_std = float(np.std(bg_pix))
-            if bar_std > 36.0 or bar_med > hi_g + 6.0:
+            if bar_std > 34.0 or bar_med > hi_g + 4.0:
                 continue
 
             # Local edge-contrast verification: a true shaded table stripe must have crisp step contrast
@@ -142,9 +175,32 @@ class GreyBandTableStrategy:
                 x_union = max(1, max(bar[2], last[2]) - min(bar[0], last[0]))
                 gap_y = bar[1] - last[3]
                 if (x_ov / float(x_union)) >= 0.72 and -4 <= gap_y <= adaptive_gap:
-                    grp.append(bar)
-                    placed = True
-                    break
+                    # Do NOT bridge two separate subtables separated by a clear blank horizontal break
+                    # (e.g., DMG p-186 Lycanthrope/Men/Snake/Sphinx/Spider/Undead Subtables have >=15px
+                    # whitespace break + subtable title inside a >=26px gap, or >=28px pure blank gap!).
+                    has_subtable_break = False
+                    if gap_y >= 26:
+                        bx_lo = max(0, min(bar[0], last[0]))
+                        bx_hi = min(w, max(bar[2], last[2]))
+                        between = body_mask[last[3] : bar[1], bx_lo:bx_hi]
+                        if between.size > 0:
+                            hp_b = np.mean(between, axis=1)
+                            has_mid_ink = bool(np.any(hp_b > 0.008))
+                            max_blank = 0
+                            cur_blank = 0
+                            for val in hp_b:
+                                if val <= 0.003:
+                                    cur_blank += 1
+                                    if cur_blank > max_blank:
+                                        max_blank = cur_blank
+                                else:
+                                    cur_blank = 0
+                            if (has_mid_ink and max_blank >= 15) or max_blank >= 28:
+                                has_subtable_break = True
+                    if not has_subtable_break:
+                        grp.append(bar)
+                        placed = True
+                        break
             if not placed:
                 groups.append([bar])
 
@@ -181,8 +237,10 @@ class GreyBandTableStrategy:
                                 hdr_top = r
                         gy1 = max(0, top_scan + hdr_top - 2)
 
-            # Expand slightly downward to absorb 1 unshaded final table row (e.g. `Depression 20 20...`)
-            bot_scan = min(h, gy2 + max(20, int(h * 0.028)))
+            # Expand downward to absorb trailing unshaded row group (up to ~1 alternating band height,
+            # e.g. 2-4 rows on DMG p-184), stopping strictly at a blank gap >= 7px before footnotes!
+            med_bar_h = int(np.median([max(1, b[3] - b[1]) for b in grp]))
+            bot_scan = min(h, gy2 + min(int(h * 0.075), max(22, int(med_bar_h * 1.15))))
             if bot_scan > gy2:
                 band_below = body_mask[gy2:bot_scan, gx1:gx2]
                 hp = np.mean(band_below, axis=1)
@@ -195,7 +253,7 @@ class GreyBandTableStrategy:
                         for r in range(first_ink, len(hp)):
                             if hp[r] <= 0.004:
                                 blank_run += 1
-                                if blank_run >= 5:
+                                if blank_run >= 7:
                                     break
                             else:
                                 blank_run = 0
@@ -1271,10 +1329,15 @@ class TableStrategyPipeline:
         self.list_blocks = ListBlockStrategy()
         self.flow_order = FlowCrossingOrderStrategy()
 
-    def detect_shaded_tables(self, body_mask: np.ndarray, body_gray: Optional[np.ndarray]) -> list[list[int]]:
+    def detect_shaded_tables(
+        self,
+        body_mask: np.ndarray,
+        body_gray: Optional[np.ndarray],
+        art_boxes: Optional[list[list[int]]] = None,
+    ) -> list[list[int]]:
         if "grey_bands" not in self.enabled:
             return []
-        return self.grey_bands.detect(body_mask, body_gray)
+        return self.grey_bands.detect(body_mask, body_gray, art_boxes=art_boxes)
 
     def detect_ruled_tables(self, body_mask: np.ndarray, global_lines: list[dict[str, Any]]) -> list[list[int]]:
         if "ruled_tables" not in self.enabled:

@@ -1455,7 +1455,14 @@ class DivideAndConquerDecoder:
         full_table_img = crop_block_highres(
             highres_img, hi_bbox, orientation_deg=orient, padding=20, max_dim=2000
         )
-        slices = slice_tall_table_with_header(full_table_img, max_slice_height=self.cfg.max_table_slice_height)
+        # Wide multi-column matrices (e.g. 8-col DMG Appendix C encounter tables on p-184/185/188)
+        # contain ~2x as many cells per row -> slice shorter so olmocr2 NEVER hits num_predict mid-row!
+        eff_slice_h = (
+            min(self.cfg.max_table_slice_height, 560)
+            if full_table_img.width >= 1100
+            else self.cfg.max_table_slice_height
+        )
+        slices = slice_tall_table_with_header(full_table_img, max_slice_height=eff_slice_h)
 
         if not self.online:
             return {
@@ -1624,6 +1631,16 @@ class DivideAndConquerDecoder:
 
         # ZERO-HTML GUARANTEE (all roles!): compile ANY embedded HTML <table>...</table> into pure GFM Markdown!
         if "<table" in text.lower() and "<tr" in text.lower():
+            # If VLM output was truncated mid-table before closing `</table>`, close any partial tag/row
+            # so all completed rows still compile cleanly into GFM Markdown instead of getting stripped!
+            if "</table>" not in text.lower():
+                text = re.sub(r"<[^>]*$", "", text)
+                if re.search(r"<t[hd]\b[^>]*>[^<]*$", text, re.I):
+                    text += "</td>"
+                if re.search(r"<tr\b[^>]*>(?:(?!</tr).)*$", text, re.I | re.S):
+                    text += "</tr>"
+                text += "</table>"
+
             def _repl_html_tbl(m: re.Match) -> str:
                 md_tbl, _st = cls._merge_markdown_table_slices([m.group(0)])
                 return "\n\n" + md_tbl + "\n\n"
@@ -1631,7 +1648,7 @@ class DivideAndConquerDecoder:
             text = re.sub(r"<table\b[^>]*>.*?</table>", _repl_html_tbl, text, flags=re.I | re.S)
 
         # Strip/convert ANY stray inline HTML tags across all roles (<sub>, <sup>, <br>, <b>, <i>, <div>, etc.)
-        if "<" in text and ">" in text:
+        if "<" in text:
             text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
             text = re.sub(r"</?(?:b|strong)\b[^>]*>", "**", text, flags=re.I)
             text = re.sub(r"</?(?:i|em)\b[^>]*>", "*", text, flags=re.I)
@@ -1641,6 +1658,8 @@ class DivideAndConquerDecoder:
                 text,
                 flags=re.I,
             )
+            # Strip any truncated trailing partial HTML tag fragment (e.g. `</td` at EOF)
+            text = re.sub(r"</?(?:table|thead|tbody|tfoot|tr|td|th|div|span|sub|sup)\b[^>]*$", "", text, flags=re.I)
 
         text = re.sub(r"\n{3,}", "\n\n", text)
         return text.strip()
