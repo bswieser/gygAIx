@@ -1235,14 +1235,18 @@ def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest, record_
             }
         )
 
-    # Re-normalize sequential 1..K reading order for active body blocks
+    # Re-normalize sequential 1..K reading order for active body blocks AND store layout["blocks"]
+    # in canonical order (running headers -> body blocks in reading_order -> footers/noise) so
+    # array order and reading_order can NEVER drift out of sync!
+    meta_top = [b for b in cleaned_blocks if b["role"] == "running_header"]
+    meta_bot = [b for b in cleaned_blocks if b["role"] in ("page_number", "noise")]
     body_blks = [b for b in cleaned_blocks if b["role"] not in ("running_header", "page_number", "noise")]
     body_blks.sort(key=lambda b: (b["reading_order"] if b["reading_order"] is not None else 9999))
     for i, b in enumerate(body_blks, start=1):
         b["reading_order"] = i
 
-    layout["blocks"] = cleaned_blocks
-    layout["page_metadata"]["total_blocks"] = len(cleaned_blocks)
+    layout["blocks"] = meta_top + body_blks + meta_bot
+    layout["page_metadata"]["total_blocks"] = len(layout["blocks"])
     layout["page_metadata"]["total_reading_blocks"] = len(body_blks)
     layout["page_metadata"]["human_edited_layout"] = True
     _atomic_write_json(lpath, layout)
@@ -1333,8 +1337,11 @@ def _sync_layout_after_coalesced_decode(book_id: str, pnum: int, layout: dict[st
         drop_ids.update(mids[1:])
         update_by_id[keep_id] = db
 
-    new_blocks: list[dict[str, Any]] = []
-    ord_counter = 0
+    # Preserve existing reading_order (NEVER re-number by raw array order, which shoves user-drawn
+    # `block_user_*` boxes appended at the end of `layout["blocks"]` to the bottom of the page!).
+    meta_top: list[dict[str, Any]] = []
+    meta_bot: list[dict[str, Any]] = []
+    body_keep: list[dict[str, Any]] = []
     for lb in layout.get("blocks") or []:
         if lb["id"] in drop_ids:
             continue
@@ -1346,13 +1353,20 @@ def _sync_layout_after_coalesced_decode(book_id: str, pnum: int, layout: dict[st
                 "bbox": list(db["bbox"]),
                 "meta": {**(lb.get("meta") or {}), "highres_bbox": list(db["highres_bbox"])},
             }
-        if lb.get("role") not in ("running_header", "page_number", "noise"):
-            ord_counter += 1
-            lb["reading_order"] = ord_counter
-        new_blocks.append(lb)
+        role = lb.get("role")
+        if role == "running_header":
+            meta_top.append(lb)
+        elif role in ("page_number", "noise"):
+            meta_bot.append(lb)
+        else:
+            body_keep.append(lb)
 
-    layout["blocks"] = new_blocks
-    layout.setdefault("page_metadata", {})["total_reading_blocks"] = ord_counter
+    body_keep.sort(key=lambda b: (b.get("reading_order") if b.get("reading_order") is not None else 9999))
+    for ord_idx, lb in enumerate(body_keep, start=1):
+        lb["reading_order"] = ord_idx
+
+    layout["blocks"] = meta_top + body_keep + meta_bot
+    layout.setdefault("page_metadata", {})["total_reading_blocks"] = len(body_keep)
     _atomic_write_json(lpath, layout)
 
 

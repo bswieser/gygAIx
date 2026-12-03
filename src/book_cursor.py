@@ -2642,8 +2642,11 @@ class BookCursor:
             raw_body_blocks = [b for b in layout["blocks"] if b.get("reading_order") is not None]
             raw_body_blocks.sort(key=lambda b: b["reading_order"])
 
+            # NEVER silently merge/coalesce boxes on a page whose layout was manually edited by a human!
+            human_edited_layout = bool((layout.get("page_metadata") or {}).get("human_edited_layout"))
             if (
-                self.decoder.cfg.coalesce_prose
+                not human_edited_layout
+                and self.decoder.cfg.coalesce_prose
                 and len(raw_body_blocks) >= self.decoder.cfg.coalesce_min_blocks
             ):
                 body_blocks = coalesce_prose_blocks_for_ocr(raw_body_blocks)

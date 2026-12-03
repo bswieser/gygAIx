@@ -632,6 +632,42 @@ class TestTableStrategiesAndRationalizer(unittest.TestCase):
         self.assertIn("| Wolf | 91-00 | 86-95 |", cleaned)
         self.assertIn("| Yeti | — | — |", cleaned)
 
+    def test_sync_layout_after_coalesced_decode_preserves_custom_reading_order(self):
+        import json, tempfile
+        from unittest.mock import patch
+        import server
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "workspace"
+            (ws / "sample" / "layouts").mkdir(parents=True)
+            # block_user_99 sits at END of layout["blocks"] array, but has reading_order=2!
+            layout = {
+                "page_metadata": {"page_id": "p-33", "total_reading_blocks": 4},
+                "blocks": [
+                    {"id": "block_1", "role": "running_header", "reading_order": None, "bbox": [0, 0, 100, 10], "meta": {"highres_bbox": [0, 0, 100, 10]}},
+                    {"id": "block_2", "role": "paragraph", "reading_order": 1, "bbox": [0, 20, 100, 40], "meta": {"highres_bbox": [0, 20, 100, 40]}},
+                    {"id": "block_3", "role": "paragraph", "reading_order": 3, "bbox": [0, 60, 100, 80], "meta": {"highres_bbox": [0, 60, 100, 80]}},
+                    {"id": "block_4", "role": "paragraph", "reading_order": 4, "bbox": [0, 85, 100, 100], "meta": {"highres_bbox": [0, 85, 100, 100]}},
+                    {"id": "block_user_99", "role": "list", "reading_order": 2, "bbox": [0, 42, 100, 58], "meta": {"highres_bbox": [0, 42, 100, 58]}},
+                ],
+            }
+            page_doc = {
+                "blocks": [
+                    {
+                        "id": "p-33:block_3",
+                        "role": "paragraph",
+                        "bbox": [0, 60, 100, 100],
+                        "highres_bbox": [0, 60, 100, 100],
+                        "merged_block_ids": ["block_3", "block_4"],
+                    }
+                ]
+            }
+            with patch.object(server, "WORKSPACE_DIR", ws):
+                server._sync_layout_after_coalesced_decode("sample", 33, layout, page_doc)
+                saved = json.loads((ws / "sample" / "layouts" / "layout_p-33.json").read_text(encoding="utf-8"))
+                body = [(b["id"], b["reading_order"]) for b in saved["blocks"] if b["reading_order"] is not None]
+                self.assertEqual(body, [("block_2", 1), ("block_user_99", 2), ("block_3", 3)])
+
 
 if __name__ == "__main__":
     unittest.main()
