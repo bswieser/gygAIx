@@ -668,6 +668,167 @@ class TestTableStrategiesAndRationalizer(unittest.TestCase):
                 body = [(b["id"], b["reading_order"]) for b in saved["blocks"] if b["reading_order"] is not None]
                 self.assertEqual(body, [("block_2", 1), ("block_user_99", 2), ("block_3", 3)])
 
+    def test_fuzzy_table_slice_header_deduplication(self):
+        from src.book_cursor import DivideAndConquerDecoder
+
+        slice1 = (
+            "| Creature Type | Plain | Rough* | Marsh |\n"
+            "| --- | --- | --- | --- |\n"
+            "| Bear, brown | — | 01-05 | — |"
+        )
+        # Slice 2 repeats the header with slight OCR drift (`Creature` & `Rough` missing `*`)
+        slice2 = (
+            "| Creature | Plain | Rough | Marsh |\n"
+            "| --- | --- | --- | --- |\n"
+            "| Wolf | 91-00 | 81-90 | — |"
+        )
+        merged_md, st = DivideAndConquerDecoder._merge_markdown_table_slices([slice1, slice2])
+        self.assertEqual(len(st["rows"]), 2)
+        self.assertEqual(st["rows"][0][0], "Bear, brown")
+        self.assertEqual(st["rows"][1][0], "Wolf")
+        self.assertEqual(merged_md.lower().count("| plain |"), 1)
+
+    def test_canonical_markdown_parses_to_semantic_blocks_and_enters_vector_index(self):
+        from src.book_cursor import get_effective_page_blocks
+        from src.semantic_index import build_semantic_chunks, load_metanyms_config
+
+        canon_md = (
+            "## HIRELINGS *(p. 32)*\n\n"
+            "### SAGE SPECIAL FIELDS\n\n"
+            "- Fauna\n"
+            "  - Mammals\n"
+            "- Flora\n\n"
+            "*Merged Encounter Table*\n\n"
+            "| Roll | Creature |\n"
+            "| --- | --- |\n"
+            "| 01-50 | Orc |\n"
+            "| 51-00 | Ogre |\n\n"
+            "![Sage Reading Scroll](assets/p-32_block_6.webp)\n\n"
+            "> Footnote about sage fees.\n"
+        )
+        pdoc = {
+            "page_id": "p-33",
+            "pdf_page": 33,
+            "printed_page": 32,
+            "running_headers": ["HIRELINGS"],
+            "canonical_markdown": canon_md,
+            "blocks": [
+                {
+                    "id": "p-33:block_6",
+                    "role": "illustration",
+                    "asset_path": "assets/p-32_block_6.webp",
+                    "structured_visual": {"title": "Sage Reading Scroll", "visual_type": "artwork"},
+                    "citation": {"book_id": "dmg", "pdf_page": 33, "printed_page": 32},
+                    "content": "![Sage](assets/p-32_block_6.webp)",
+                }
+            ],
+        }
+        eff = get_effective_page_blocks(pdoc)
+        roles = [b["role"] for b in eff]
+        self.assertEqual(roles, ["header", "list", "table", "illustration", "footnote"])
+        tbl_b = next(b for b in eff if b["role"] == "table")
+        self.assertEqual(tbl_b["structured_table"]["headers"], ["Roll", "Creature"])
+        self.assertEqual(len(tbl_b["structured_table"]["rows"]), 2)
+        art_b = next(b for b in eff if b["role"] == "illustration")
+        self.assertEqual(art_b["id"], "p-33:block_6")
+        self.assertEqual(art_b["structured_visual"]["title"], "Sage Reading Scroll")
+
+        # Verify canonical_markdown flows directly into Stage 2 semantic chunks!
+        book_json = {"book_id": "dmg", "pages": [pdoc]}
+        nodes, _edges = build_semantic_chunks(book_json, {}, load_metanyms_config())
+        tbl_nodes = [n for n in nodes if n["node_type"] == "table"]
+        self.assertEqual(len(tbl_nodes), 1)
+        self.assertIn("Ogre", tbl_nodes[0]["content_markdown"])
+
+    def test_canonical_markdown_lock_patch_reset_and_merge_tables_endpoints(self):
+        import json, tempfile
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        import server
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "workspace"
+            bdir = ws / "sample"
+            (bdir / "layouts").mkdir(parents=True)
+            (bdir / "pages_decoded").mkdir(parents=True)
+            (bdir / "layouts" / "layout_p-33.json").write_text(
+                json.dumps({
+                    "page_metadata": {"page_id": "p-33", "total_reading_blocks": 3},
+                    "blocks": [
+                        {"id": "block_1", "role": "paragraph", "reading_order": 1, "bbox": [0, 0, 100, 30], "meta": {"highres_bbox": [0, 0, 100, 30]}},
+                        {"id": "block_2", "role": "table", "reading_order": 2, "bbox": [0, 40, 100, 80], "meta": {"highres_bbox": [0, 40, 100, 80]}},
+                        {"id": "block_3", "role": "table", "reading_order": 3, "bbox": [0, 90, 100, 130], "meta": {"highres_bbox": [0, 90, 100, 130]}},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            (bdir / "pages_decoded" / "decoded_p-33.json").write_text(
+                json.dumps({
+                    "page_id": "p-33",
+                    "pdf_page": 33,
+                    "printed_page": 32,
+                    "running_headers": ["HIRELINGS"],
+                    "blocks": [
+                        {"id": "p-33:block_1", "role": "paragraph", "reading_order": 1, "content": "Original sage text.", "citation": {"book_id": "sample", "pdf_page": 33, "printed_page": 32}},
+                        {"id": "p-33:block_2", "role": "table", "reading_order": 2, "content": "| Roll | Item |\n| --- | --- |\n| 1 | Sword |", "citation": {"book_id": "sample", "pdf_page": 33, "printed_page": 32}},
+                        {"id": "p-33:block_3", "role": "table", "reading_order": 3, "content": "| Roll* | Item |\n| --- | --- |\n| 2 | Shield |", "citation": {"book_id": "sample", "pdf_page": 33, "printed_page": 32}},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            with patch.object(server, "WORKSPACE_DIR", ws):
+                client = TestClient(server.app)
+                # 1. Save Canonical Raw MD
+                r1 = client.put("/api/books/sample/page/33/content", json={
+                    "blocks": [],
+                    "canonical_markdown": "Original sage text.\n\n| Roll | Item |\n| --- | --- |\n| 1 | Sword |\n| 2 | Shield |",
+                })
+                self.assertEqual(r1.status_code, 200)
+                self.assertIn("Shield", r1.json()["decoded"]["canonical_markdown"])
+
+                # 2. Edit a block with canonical_action="keep" -> Canonical MD is NOT obliterated!
+                r2 = client.put("/api/books/sample/page/33/content", json={
+                    "blocks": [{"id": "p-33:block_1", "content": "Updated sage text."}],
+                    "canonical_action": "keep",
+                })
+                self.assertEqual(r2.status_code, 200)
+                self.assertIn("Original sage text.", r2.json()["decoded"]["canonical_markdown"])
+
+                # 3. Edit block with canonical_action="patch" -> surgically updates inside Canonical MD!
+                r3 = client.put("/api/books/sample/page/33/content", json={
+                    "blocks": [{"id": "p-33:block_1", "content": "Patched sage text."}],
+                    "canonical_action": "patch",
+                })
+                self.assertEqual(r3.status_code, 200)
+                # Note: block_1 was already "Updated sage text." in step 2; test patching from current block text!
+                r3b = client.put("/api/books/sample/page/33/content", json={
+                    "blocks": [{"id": "p-33:block_1", "content": "Original sage text."}],
+                    "canonical_action": "keep",
+                })
+                self.assertEqual(r3b.status_code, 200)
+                r3c = client.put("/api/books/sample/page/33/content", json={
+                    "blocks": [{"id": "p-33:block_1", "content": "Patched sage text."}],
+                    "canonical_action": "patch",
+                })
+                self.assertEqual(r3c.status_code, 200)
+                self.assertIn("Patched sage text.", r3c.json()["decoded"]["canonical_markdown"])
+                self.assertIn("Shield", r3c.json()["decoded"]["canonical_markdown"])
+
+                # 4. Reset Canonical MD explicitly
+                r4 = client.delete("/api/books/sample/page/33/canonical")
+                self.assertEqual(r4.status_code, 200)
+                self.assertNotIn("canonical_markdown", r4.json()["decoded"])
+
+                # 5. Merge 2 split table blocks (fuzzy header dedup!)
+                r5 = client.post("/api/books/sample/page/33/merge-table-blocks", json={"block_ids": ["block_2", "block_3"]})
+                self.assertEqual(r5.status_code, 200)
+                tbls = [b for b in r5.json()["decoded"]["blocks"] if b["role"] == "table"]
+                self.assertEqual(len(tbls), 1)
+                self.assertIn("Sword", tbls[0]["content"])
+                self.assertIn("Shield", tbls[0]["content"])
+                self.assertEqual(tbls[0]["content"].lower().count("| item |"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,7 @@ from typing import Any, Optional
 import networkx as nx
 import numpy as np
 
-from src.book_cursor import OllamaClient, extract_inline_subtopic
+from src.book_cursor import OllamaClient, extract_inline_subtopic, get_effective_page_blocks
 
 METANYMS_PATH = Path(__file__).parent / "metanyms.json"
 EMBED_DIM = 768
@@ -255,7 +255,7 @@ def build_semantic_chunks(
         pdf_p = pdoc["pdf_page"]
         printed_p = pdoc.get("printed_page") or pdf_p
 
-        for blk in pdoc.get("blocks", []):
+        for blk in get_effective_page_blocks(pdoc):
             role = blk["role"]
             content = blk.get("content", "").strip()
             if not content:

@@ -31,7 +31,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.book_compositor import BOOK_ROLES, compose_book_package, load_book_meta, save_book_meta
-from src.book_cursor import BookCursor, DecoderConfig, DivideAndConquerDecoder, OllamaClient, polish_page_markdown
+from src.book_cursor import (
+    BookCursor,
+    DecoderConfig,
+    DivideAndConquerDecoder,
+    OllamaClient,
+    patch_block_in_canonical_markdown,
+    polish_page_markdown,
+)
 from src.book_summarizer import (
     build_library_catalog,
     build_summary_graph_nodes_and_edges,
@@ -454,9 +461,15 @@ def ensure_page_layout(
     return layout
 
 
-def render_page_markdown(page_doc: Optional[dict[str, Any]], use_polished: bool = True) -> str:
+def render_page_markdown(
+    page_doc: Optional[dict[str, Any]],
+    use_polished: bool = True,
+    use_canonical: bool = True,
+) -> str:
     if not page_doc:
         return ""
+    if use_canonical and (page_doc.get("canonical_markdown") or "").strip():
+        return str(page_doc["canonical_markdown"]).strip()
     if use_polished and page_doc.get("polished_markdown"):
         return str(page_doc["polished_markdown"]).strip()
     lines: list[str] = []
@@ -506,15 +519,22 @@ class DecodeRequest(BaseModel):
     only_changed: bool = False
     ollama_url: str = DEFAULT_OLLAMA_URL
     force: bool = True
+    canonical_action: str = "keep"  # keep | patch | reset
 
 
 class ContentSaveRequest(BaseModel):
     blocks: list[dict[str, Any]]
     printed_page: Optional[int] = None
     running_headers: Optional[list[str]] = None
+    canonical_markdown: Optional[str] = None
+    canonical_action: Optional[str] = None  # keep | patch | reset
     polished_markdown: Optional[str] = None
     review_status: Optional[str] = None
     review_note: Optional[str] = None
+
+
+class MergeTableBlocksRequest(BaseModel):
+    block_ids: list[str]
 
 
 class JobStartRequest(BaseModel):
@@ -1417,11 +1437,14 @@ def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
         # Re-read the FRESHEST decoded_p-*.json under page lock and merge ONLY this block!
         full_id = f"{pid}:{short_id}"
         eff_role = dec.get("visual_type") if (target_blk["role"] == "illustration" and dec.get("visual_type") in ("diagram", "map")) else target_blk["role"]
+        canon_patch_info: Optional[dict[str, Any]] = None
         with get_page_lock(book_id, pnum):
             page_doc = json.loads(dpath.read_text(encoding="utf-8"))
             replaced = False
+            old_content = ""
             for i, b in enumerate(page_doc.get("blocks", [])):
                 if b["id"] == full_id or b["id"].endswith(f":{short_id}"):
+                    old_content = b.get("content") or ""
                     page_doc["blocks"][i] = {
                         **b,
                         **dec,
@@ -1455,12 +1478,32 @@ def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
                 )
                 page_doc["blocks"].sort(key=lambda b: b.get("reading_order") or 9999)
 
+            # Respect Canonical Raw MD lock (NEVER silently obliterate manual Raw MD edits!)
+            if page_doc.get("canonical_markdown"):
+                if req.canonical_action == "reset":
+                    page_doc.pop("canonical_markdown", None)
+                    canon_patch_info = {"action": "reset", "patched": True}
+                elif req.canonical_action == "patch":
+                    updated_cm, ok_p, reason_p = patch_block_in_canonical_markdown(
+                        page_doc["canonical_markdown"], old_content, dec.get("content") or "", role=eff_role
+                    )
+                    if ok_p:
+                        page_doc["canonical_markdown"] = updated_cm
+                    canon_patch_info = {"action": "patch", "patched": ok_p, "reason": reason_p}
+                else:
+                    canon_patch_info = {"action": "keep", "patched": False}
+
             page_doc["layout_dirty"] = any(b.get("needs_reocr") for b in page_doc.get("blocks", []))
             page_doc.pop("polished_markdown", None)
             page_doc.pop("polish_stats", None)
             _atomic_write_json(dpath, page_doc)
         JOBS.log(f"Re-decoded {pid}:{short_id} cleanly ({len(dec.get('content', ''))} chars).")
-        return {"ok": True, "decoded": page_doc, "markdown": render_page_markdown(page_doc)}
+        return {
+            "ok": True,
+            "decoded": page_doc,
+            "markdown": render_page_markdown(page_doc),
+            "canonical_patch": canon_patch_info,
+        }
 
     # Incremental Re-OCR: decode ONLY new, undecoded, moved/resized, or role-changed blocks using current saved layout!
     dpath = dirs["decoded"] / f"decoded_{pid}.json"
@@ -1561,6 +1604,27 @@ def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
             page_doc["layout_dirty"] = False
             page_doc.pop("polished_markdown", None)
             page_doc.pop("polish_stats", None)
+            canon_patch_info: Optional[dict[str, Any]] = None
+            if page_doc.get("canonical_markdown"):
+                if req.canonical_action == "reset":
+                    page_doc.pop("canonical_markdown", None)
+                    canon_patch_info = {"action": "reset", "patched": True}
+                elif req.canonical_action == "patch":
+                    cm = page_doc["canonical_markdown"]
+                    patched_n = 0
+                    missed_ids: list[str] = []
+                    for sid, (lb_p, dec_p) in fresh_results.items():
+                        prev_c = (cur_by_id.get(sid) or {}).get("content") or ""
+                        new_c = dec_p.get("content") or ""
+                        cm, ok_p, _rp = patch_block_in_canonical_markdown(cm, prev_c, new_c, role=lb_p["role"])
+                        if ok_p:
+                            patched_n += 1
+                        else:
+                            missed_ids.append(sid)
+                    page_doc["canonical_markdown"] = cm
+                    canon_patch_info = {"action": "patch", "patched_count": patched_n, "missed_ids": missed_ids}
+                else:
+                    canon_patch_info = {"action": "keep"}
             _atomic_write_json(dpath, page_doc)
 
         skipped = len(body_blks) - len(to_decode)
@@ -1571,9 +1635,16 @@ def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
             "markdown": render_page_markdown(page_doc),
             "decoded_count": len(to_decode),
             "skipped_count": skipped,
+            "canonical_patch": canon_patch_info,
         }
 
     # Full single-page decode using current saved layout (serialized on VLM + locked write)
+    existing_canonical = None
+    if dpath.exists() and req.canonical_action != "reset":
+        try:
+            existing_canonical = json.loads(dpath.read_text(encoding="utf-8")).get("canonical_markdown")
+        except Exception:
+            existing_canonical = None
     JOBS.log(f"Decoding full {pid} ({layout['page_metadata']['total_reading_blocks']} blocks using saved layout)...")
     with _VLM_DECODE_LOCK:
         page_doc = cursor.read_page(pnum, layout, force=req.force)
@@ -1581,6 +1652,8 @@ def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
         _sync_layout_after_coalesced_decode(book_id, pnum, layout, page_doc)
         for b in page_doc.get("blocks", []):
             b["needs_reocr"] = False
+        if existing_canonical and req.canonical_action != "reset":
+            page_doc["canonical_markdown"] = existing_canonical
         page_doc["layout_dirty"] = False
         _atomic_write_json(dpath, page_doc)
     JOBS.log(f"Done {pid} -> printed p.{page_doc.get('printed_page')} ({len(page_doc.get('blocks', []))} blocks).")
@@ -1622,11 +1695,13 @@ def _save_content_locked(book_id: str, pnum: int, req: ContentSaveRequest):
 
     edits_by_id = {b["id"]: b for b in req.blocks}
     any_block_changed = False
+    changed_diffs: list[tuple[str, str, str, str]] = []  # (block_id, old_content, new_content, role)
     for blk in page_doc.get("blocks", []):
         if blk["id"] in edits_by_id:
             ed = edits_by_id[blk["id"]]
             changed_this = False
-            if "content" in ed and ed["content"] != blk.get("content", ""):
+            old_c = blk.get("content", "")
+            if "content" in ed and ed["content"] != old_c:
                 blk["content"] = ed["content"]
                 changed_this = True
             if "role" in ed and ed["role"] != blk.get("role"):
@@ -1634,16 +1709,46 @@ def _save_content_locked(book_id: str, pnum: int, req: ContentSaveRequest):
                 changed_this = True
             if changed_this:
                 blk["human_edited"] = True
+                if blk.get("role") == "table" and "|" in (blk.get("content") or ""):
+                    _, st_tbl = DivideAndConquerDecoder._merge_markdown_table_slices([blk["content"]])
+                    blk["structured_table"] = st_tbl
                 any_block_changed = True
+                changed_diffs.append((blk["id"], old_c, blk.get("content", ""), blk.get("role", "paragraph")))
 
     page_doc["human_edited"] = True
+    canon_patch_info: Optional[dict[str, Any]] = None
+    if req.canonical_markdown is not None:
+        page_doc["canonical_markdown"] = req.canonical_markdown
+        # Manual Canonical Raw MD supersedes any AI Polish overlay
+        page_doc.pop("polished_markdown", None)
+        page_doc.pop("polish_stats", None)
+    elif req.canonical_action == "reset":
+        page_doc.pop("canonical_markdown", None)
+        canon_patch_info = {"action": "reset", "patched": True}
+    elif page_doc.get("canonical_markdown") and changed_diffs:
+        if req.canonical_action == "patch":
+            cm = page_doc["canonical_markdown"]
+            patched_n = 0
+            missed_ids: list[str] = []
+            for bid, old_c, new_c, role in changed_diffs:
+                cm, ok_p, _rp = patch_block_in_canonical_markdown(cm, old_c, new_c, role=role)
+                if ok_p:
+                    patched_n += 1
+                else:
+                    missed_ids.append(bid)
+            page_doc["canonical_markdown"] = cm
+            canon_patch_info = {"action": "patch", "patched_count": patched_n, "missed_ids": missed_ids}
+        else:
+            # Safe default: NEVER silently obliterate manual Canonical Raw MD edits when saving blocks!
+            canon_patch_info = {"action": "keep"}
+
     if req.polished_markdown is not None:
         page_doc["polished_markdown"] = req.polished_markdown
     elif any_block_changed:
-        # Only clear polished overlay if the user actually modified underlying block text/roles!
+        # Clear AI Polish overlay only (NOT canonical_markdown!) when underlying blocks change
         page_doc.pop("polished_markdown", None)
         page_doc.pop("polish_stats", None)
-    dpath.write_text(json.dumps(page_doc, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_json(dpath, page_doc)
 
     if req.review_status is not None or req.review_note is not None:
         rstate = load_review_state(book_id)
@@ -1655,7 +1760,108 @@ def _save_content_locked(book_id: str, pnum: int, req: ContentSaveRequest):
         rstate[pid] = cur
         save_review_state(book_id, rstate)
 
+    return {
+        "ok": True,
+        "decoded": page_doc,
+        "markdown": render_page_markdown(page_doc),
+        "canonical_patch": canon_patch_info,
+    }
+
+
+@app.delete("/api/books/{book_id}/page/{pnum}/canonical")
+def api_reset_canonical_markdown(book_id: str, pnum: int):
+    """Explicitly discards the Canonical Raw MD override and re-derives Raw MD cleanly from blocks[]."""
+    dirs = get_book_dirs(book_id)
+    pid = f"p-{pnum}"
+    dpath = dirs["decoded"] / f"decoded_{pid}.json"
+    if not dpath.exists():
+        raise HTTPException(status_code=404, detail="Page has not been decoded yet")
+    with get_page_lock(book_id, pnum):
+        page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+        page_doc.pop("canonical_markdown", None)
+        _atomic_write_json(dpath, page_doc)
     return {"ok": True, "decoded": page_doc, "markdown": render_page_markdown(page_doc)}
+
+
+@app.post("/api/books/{book_id}/page/{pnum}/merge-table-blocks")
+def api_merge_table_blocks(book_id: str, pnum: int, req: MergeTableBlocksRequest):
+    """
+    Merges 2+ split table blocks on a page cleanly in `decoded_p-*.json` (and removes absorbed
+    siblings from `layout_p-*.json`), deduplicating repeated slice headers via fuzzy header matching!
+    """
+    if len(req.block_ids) < 2:
+        raise HTTPException(status_code=400, detail="Select at least 2 table blocks to merge.")
+    dirs = get_book_dirs(book_id)
+    pid = f"p-{pnum}"
+    dpath = dirs["decoded"] / f"decoded_{pid}.json"
+    lpath = dirs["layouts"] / f"layout_{pid}.json"
+    if not dpath.exists():
+        raise HTTPException(status_code=404, detail="Page has not been decoded yet")
+
+    want_short = {bid.split(":")[-1] for bid in req.block_ids}
+    with get_page_lock(book_id, pnum):
+        page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+        blocks = page_doc.get("blocks") or []
+        picked = [b for b in blocks if b["id"].split(":")[-1] in want_short]
+        if len(picked) < 2:
+            raise HTTPException(status_code=400, detail="Could not find at least 2 matching blocks on this page.")
+
+        slices = [b.get("content") or "" for b in picked if (b.get("content") or "").strip()]
+        merged_md, structured = DivideAndConquerDecoder._merge_markdown_table_slices(slices)
+        keep_short = picked[0]["id"].split(":")[-1]
+        drop_shorts = {b["id"].split(":")[-1] for b in picked[1:]}
+
+        new_blocks = []
+        ord_i = 0
+        for b in blocks:
+            sid = b["id"].split(":")[-1]
+            if sid in drop_shorts:
+                continue
+            ord_i += 1
+            if sid == keep_short:
+                b = {
+                    **b,
+                    "role": "table",
+                    "content": merged_md,
+                    "structured_table": structured,
+                    "human_edited": True,
+                    "reading_order": ord_i,
+                }
+            else:
+                b = {**b, "reading_order": ord_i}
+            new_blocks.append(b)
+        page_doc["blocks"] = new_blocks
+        page_doc["human_edited"] = True
+        page_doc.pop("polished_markdown", None)
+        page_doc.pop("polish_stats", None)
+        _atomic_write_json(dpath, page_doc)
+
+        if lpath.exists():
+            layout = json.loads(lpath.read_text(encoding="utf-8"))
+            new_lblocks = []
+            lord = 0
+            for lb in layout.get("blocks") or []:
+                if lb["id"] in drop_shorts:
+                    continue
+                if lb["id"] == keep_short:
+                    lb = {**lb, "role": "table"}
+                if lb.get("role") not in ("running_header", "page_number", "noise"):
+                    lord += 1
+                    lb["reading_order"] = lord
+                new_lblocks.append(lb)
+            layout["blocks"] = new_lblocks
+            layout.setdefault("page_metadata", {})["total_reading_blocks"] = lord
+            layout["page_metadata"]["human_edited_layout"] = True
+            _atomic_write_json(lpath, layout)
+
+    JOBS.log(f"Merged {len(picked)} table blocks into {pid}:{keep_short} (deduped repeated headers).")
+    return {
+        "ok": True,
+        "merged_into": f"{pid}:{keep_short}",
+        "merged_count": len(picked),
+        "decoded": page_doc,
+        "markdown": render_page_markdown(page_doc),
+    }
 
 
 @app.post("/api/books/{book_id}/page/{pnum}/polish")

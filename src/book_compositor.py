@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from src.book_cursor import get_effective_page_blocks
 from src.map_grid_extractor import render_map_spec_svg
 
 BOOK_ROLES = (
@@ -719,10 +720,11 @@ def compose_book_package(
                 }
             )
 
-            # NOTE: We intentionally assemble from structured `blocks` (which hold exact roles,
-            # assets, structured tables, and stitched_from flags) rather than opaque `polished_markdown`
-            # when stitching tables/assets, EXCEPT if blocks are empty we fall back to polished_markdown.
-            blocks = pdoc.get("blocks") or []
+            # One-way pipe (`Blocks -> Canonical Page MD -> Downstream`):
+            # If the user saved manual `canonical_markdown`, parse it into clean semantic blocks
+            # (preserving matched artwork/map metadata & re-parsed `structured_table`s);
+            # otherwise assemble directly from structured `blocks`.
+            blocks = get_effective_page_blocks(pdoc)
             if not blocks and pdoc.get("polished_markdown"):
                 emitted.append({"kind": "prose", "text": pdoc["polished_markdown"].strip(), "printed_page": printed_p})
                 continue

@@ -2108,6 +2108,49 @@ class DivideAndConquerDecoder:
                     groups.append({"group": grp, "start_col": idx, "end_col": idx, "subcolumns": [sub]})
         return groups
 
+    @staticmethod
+    def _headers_match_fuzzy(cand: list[str], ref: list[str]) -> bool:
+        """
+        True when `cand` is a repeated table header row from a stitched slice (tolerating minor OCR
+        drift like `Rough*` vs `Rough`, `Creature Type` vs `Creature`, or +/-1 trailing blank col).
+        """
+        from difflib import SequenceMatcher
+
+        if not cand or not ref:
+            return False
+        norm = lambda s: re.sub(r"[^a-z0-9]+", " ", str(s or "").lower()).strip()
+        c_norm = [norm(x) for x in cand]
+        r_norm = [norm(x) for x in ref]
+        # Exact normalized match
+        if len(c_norm) == len(r_norm) and c_norm == r_norm:
+            return True
+        c_non = [x for x in c_norm if x]
+        r_non = [x for x in r_norm if x]
+        if len(c_non) < 2 or len(r_non) < 2:
+            return False
+        if abs(len(cand) - len(ref)) > 2:
+            return False
+        # Positional similarity across overlapping columns
+        n_cmp = min(len(c_norm), len(r_norm))
+        matches = 0
+        compared = 0
+        for i in range(n_cmp):
+            a, b = c_norm[i], r_norm[i]
+            if not a and not b:
+                continue
+            compared += 1
+            if a == b or (a and b and (a in b or b in a or SequenceMatcher(None, a, b).ratio() >= 0.72)):
+                matches += 1
+        if compared >= 2 and (matches / float(compared)) >= 0.60:
+            return True
+        # Order-tolerant subset check (when 1 extra blank col shifted slice 2's header by 1)
+        set_hits = sum(
+            1
+            for a in c_non
+            if any(a == b or a in b or b in a or SequenceMatcher(None, a, b).ratio() >= 0.78 for b in r_non)
+        )
+        return (set_hits / float(len(c_non))) >= 0.65
+
     @classmethod
     def _merge_markdown_table_slices(cls, slices: list[str]) -> tuple[str, dict[str, Any]]:
         headers: list[str] = []
@@ -2137,8 +2180,12 @@ class DivideAndConquerDecoder:
                     header_groups = hg_html
                     group_legend = gl_html
                     header_strategy = strat_html
+                else:
+                    # Only prepend h_html as data if it is NOT a repeated/fuzzy-matched slice header!
+                    if h_html and not cls._headers_match_fuzzy(h_html, headers):
+                        r_html = [h_html] + r_html
                 for r in r_html:
-                    if headers and [c.lower() for c in r] == [h.lower() for h in headers]:
+                    if headers and cls._headers_match_fuzzy(r, headers):
                         continue
                     if len(r) < len(headers):
                         r.extend([""] * (len(headers) - len(r)))
@@ -2189,11 +2236,13 @@ class DivideAndConquerDecoder:
                 header_strategy = enc["header_strategy"]
                 rows.extend(flat_r)
             else:
-                if len(flat_h) == len(headers) and [c.lower() for c in flat_h] == [h.lower() for h in headers]:
+                if cls._headers_match_fuzzy(flat_h, headers):
                     add_rows = flat_r
                 else:
                     add_rows = [flat_h] + flat_r
                 for r in add_rows:
+                    if headers and cls._headers_match_fuzzy(r, headers):
+                        continue
                     if len(r) < len(headers):
                         r.extend([""] * (len(headers) - len(r)))
                     rows.append(r[: len(headers)])
@@ -2263,6 +2312,312 @@ class DivideAndConquerDecoder:
             "rows": rows,
             "notes": notes,
         }
+
+
+# ======================================================================
+# Canonical Page Markdown -> Semantic Blocks Parser (One-Way Pipe!)
+# ======================================================================
+_PAGE_BANNER_RE = re.compile(r"^##\s+.+?\*\(p\.\s*[^)]+\)\*\s*$")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_MD_IMG_RE = re.compile(r"^!\[([^\]]*)\]\(([^)]+)\)\s*$")
+_MD_LIST_RE = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)")
+_MD_QUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
+
+
+def markdown_to_semantic_blocks(
+    md: str,
+    page_doc: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """
+    Deterministically parses a page's `canonical_markdown` (manually edited Raw MD, with ZERO
+    comment anchors required!) into structured semantic blocks (`header`, `table` with re-parsed
+    `structured_table`, `list`, `illustration`/`map`/`diagram` preserving matched `asset_path` +
+    `structured_visual` metadata, `footnote`, `caption`, `paragraph`) for downstream consumers:
+    768-d Vector Index (`semantic_index.py`), `tables.json`, and Stage 3 Manual (`book_compositor.py`).
+    """
+    if not (md or "").strip():
+        return []
+
+    page_id = page_doc.get("page_id") or f"p-{page_doc.get('pdf_page', 0)}"
+    pdf_page = int(page_doc.get("pdf_page") or 0)
+    printed_page = page_doc.get("printed_page")
+    running_headers = list(page_doc.get("running_headers") or [])
+    book_id = ""
+    for b in page_doc.get("blocks") or []:
+        cid = (b.get("citation") or {}).get("book_id")
+        if cid:
+            book_id = cid
+            break
+
+    # Index existing visual/asset blocks so canonical MD `![Alt](assets/...)` keeps full metadata!
+    visual_by_asset: dict[str, dict[str, Any]] = {}
+    for b in page_doc.get("blocks") or []:
+        ap = (b.get("asset_path") or "").strip().replace("\\", "/")
+        if ap:
+            visual_by_asset[ap] = b
+            visual_by_asset[Path(ap).name] = b
+
+    lines = (md or "").replace("\r\n", "\n").splitlines()
+    # Skip leading page banner `## RUNNING HEADER *(p. N)*` if present
+    start_i = 0
+    while start_i < len(lines) and not lines[start_i].strip():
+        start_i += 1
+    if start_i < len(lines) and _PAGE_BANNER_RE.match(lines[start_i].strip()):
+        start_i += 1
+
+    raw_items: list[dict[str, Any]] = []
+    i = start_i
+    n = len(lines)
+
+    def _is_table_start(idx: int) -> bool:
+        s = lines[idx].strip()
+        if "|" not in s or not s.startswith("|"):
+            return False
+        if idx + 1 < n and "|" in lines[idx + 1] and re.search(r"-{2,}", lines[idx + 1]):
+            return True
+        return s.count("|") >= 2
+
+    while i < n:
+        ln = lines[i]
+        s = ln.strip()
+        if not s:
+            i += 1
+            continue
+
+        # 1. Fenced code block (attach to preceding visual block if diagram/map!)
+        if s.startswith("```"):
+            fence_lines = [ln]
+            i += 1
+            while i < n:
+                fence_lines.append(lines[i])
+                if lines[i].strip().startswith("```"):
+                    i += 1
+                    break
+                i += 1
+            fence_txt = "\n".join(fence_lines).strip()
+            if raw_items and raw_items[-1]["role"] in ("illustration", "diagram", "map"):
+                raw_items[-1]["content"] = (raw_items[-1]["content"] + "\n\n" + fence_txt).strip()
+            else:
+                raw_items.append({"role": "paragraph", "content": fence_txt})
+            continue
+
+        # 2. Image / Visual block `![Alt](assets/...)`
+        m_img = _MD_IMG_RE.match(s)
+        if m_img:
+            alt_txt, href = m_img.group(1).strip(), m_img.group(2).strip().replace("\\", "/")
+            # Normalize Studio proxy URLs (`/api/books/<id>/assets/<name>`) back to `assets/<name>`
+            m_proxy = re.search(r"/assets/([^/?#]+)$", href)
+            norm_ap = f"assets/{m_proxy.group(1)}" if m_proxy else href
+            matched = visual_by_asset.get(norm_ap) or visual_by_asset.get(Path(norm_ap).name)
+            eff_role = (matched or {}).get("role") or "illustration"
+            if eff_role not in ("illustration", "diagram", "map"):
+                eff_role = "illustration"
+            item: dict[str, Any] = {
+                "role": eff_role,
+                "content": f"![{alt_txt}]({norm_ap})",
+                "asset_path": (matched or {}).get("asset_path") or norm_ap,
+            }
+            if matched:
+                if matched.get("id"):
+                    item["matched_id"] = matched["id"]
+                if matched.get("structured_visual"):
+                    item["structured_visual"] = matched["structured_visual"]
+                if matched.get("description"):
+                    item["description"] = matched["description"]
+                if matched.get("bbox"):
+                    item["bbox"] = matched["bbox"]
+                if matched.get("highres_bbox"):
+                    item["highres_bbox"] = matched["highres_bbox"]
+            raw_items.append(item)
+            i += 1
+            continue
+
+        # 3. Markdown Table (optionally absorbing immediately preceding single-line `*Pre-Note*` or `**Column Groups:**`)
+        if _is_table_start(i):
+            tbl_lines = []
+            while i < n and lines[i].strip() and "|" in lines[i]:
+                tbl_lines.append(lines[i].strip())
+                i += 1
+            prefix_parts: list[str] = []
+            while raw_items and raw_items[-1]["role"] == "paragraph":
+                prev_c = raw_items[-1]["content"].strip()
+                is_prenote = (
+                    "\n" not in prev_c
+                    and (
+                        (prev_c.startswith("*") and prev_c.endswith("*") and not prev_c.startswith("**"))
+                        or prev_c.startswith("**Column Groups:**")
+                    )
+                )
+                if is_prenote:
+                    prefix_parts.insert(0, raw_items.pop()["content"].strip())
+                else:
+                    break
+            tbl_md = ("\n\n".join(prefix_parts) + "\n\n" if prefix_parts else "") + "\n".join(tbl_lines)
+            _norm_md, structured = DivideAndConquerDecoder._merge_markdown_table_slices([tbl_md])
+            raw_items.append({
+                "role": "table",
+                "content": tbl_md.strip(),
+                "structured_table": structured,
+            })
+            continue
+
+        # 4. Heading (`# ...` .. `###### ...`)
+        m_hdr = _MD_HEADING_RE.match(s)
+        if m_hdr:
+            raw_items.append({"role": "header", "content": m_hdr.group(2).strip()})
+            i += 1
+            continue
+
+        # 5. Blockquote (`> ...`) -> `footnote`
+        if _MD_QUOTE_RE.match(ln):
+            q_lines = []
+            while i < n and _MD_QUOTE_RE.match(lines[i]):
+                q_lines.append(_MD_QUOTE_RE.match(lines[i]).group(1))
+                i += 1
+            raw_items.append({"role": "footnote", "content": "\n".join(q_lines).strip()})
+            continue
+
+        # 6. List (`- `, `* `, `1. ` including nested indented items)
+        if _MD_LIST_RE.match(ln):
+            l_lines = []
+            while i < n:
+                cur = lines[i]
+                if not cur.strip():
+                    # Allow single blank line only if next non-blank line continues the list
+                    if i + 1 < n and _MD_LIST_RE.match(lines[i + 1]):
+                        i += 1
+                        continue
+                    break
+                if _MD_LIST_RE.match(cur) or cur.startswith(("  ", "\t")):
+                    l_lines.append(cur.rstrip())
+                    i += 1
+                else:
+                    break
+            raw_items.append({"role": "list", "content": "\n".join(l_lines).strip()})
+            continue
+
+        # 7. Pure single-line `*Caption*` right after an illustration/map/diagram
+        if (
+            s.startswith("*")
+            and s.endswith("*")
+            and not s.startswith("**")
+            and len(s) >= 4
+            and (i + 1 >= n or not lines[i + 1].strip())
+            and raw_items
+            and raw_items[-1]["role"] in ("illustration", "diagram", "map")
+        ):
+            raw_items.append({"role": "caption", "content": s.strip("*").strip()})
+            i += 1
+            continue
+
+        # 8. Standard prose paragraph (collect contiguous non-structural lines)
+        p_lines = []
+        while i < n:
+            cur = lines[i]
+            cs = cur.strip()
+            if not cs:
+                break
+            if (
+                cs.startswith("```")
+                or _MD_IMG_RE.match(cs)
+                or _MD_HEADING_RE.match(cs)
+                or _MD_QUOTE_RE.match(cur)
+                or _MD_LIST_RE.match(cur)
+                or _is_table_start(i)
+            ):
+                break
+            p_lines.append(cur.rstrip())
+            i += 1
+        p_txt = "\n".join(p_lines).strip()
+        if p_txt:
+            raw_items.append({"role": "paragraph", "content": p_txt})
+
+    # Convert into standard decoded block dicts
+    blocks_out: list[dict[str, Any]] = []
+    base_cit = {
+        "book_id": book_id,
+        "pdf_page": pdf_page,
+        "printed_page": printed_page,
+        "running_headers": running_headers,
+    }
+    for idx, item in enumerate(raw_items, start=1):
+        bid = item.pop("matched_id", None) or f"{page_id}:canon_{idx}"
+        blk: dict[str, Any] = {
+            "id": bid,
+            "role": item["role"],
+            "reading_order": idx,
+            "breadcrumb": running_headers,
+            "citation": dict(base_cit),
+            "content": item["content"],
+            "from_canonical_markdown": True,
+            "human_edited": True,
+        }
+        for extra_k in ("structured_table", "asset_path", "structured_visual", "description", "bbox", "highres_bbox"):
+            if extra_k in item:
+                blk[extra_k] = item[extra_k]
+        blocks_out.append(blk)
+    return blocks_out
+
+
+def get_effective_page_blocks(page_doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """
+    Single downstream entry point for the one-way pipe (`Blocks -> Canonical Page MD -> Downstream`):
+      - If the user saved manual `canonical_markdown`, returns clean parsed semantic blocks from it.
+      - Otherwise returns `page_doc["blocks"]`.
+    """
+    canon = (page_doc.get("canonical_markdown") or "").strip()
+    if canon:
+        parsed = markdown_to_semantic_blocks(canon, page_doc)
+        if parsed:
+            return parsed
+    return list(page_doc.get("blocks") or [])
+
+
+def patch_block_in_canonical_markdown(
+    canonical_md: str,
+    old_content: str,
+    new_content: str,
+    role: str = "paragraph",
+) -> tuple[str, bool, str]:
+    """
+    Surgically replaces `old_content` with `new_content` inside `canonical_md` without disturbing
+    manual edits elsewhere on the page (e.g., merged tables). Returns `(updated_md, patched, reason)`.
+    """
+    def _decorate(txt: str) -> str:
+        t = (txt or "").strip()
+        if not t:
+            return ""
+        if role == "header":
+            return f"### {t.lstrip('#').strip()}"
+        if role == "caption":
+            return f"*{t.strip('*').strip()}*"
+        if role == "footnote":
+            return "\n".join(f"> {ln}" for ln in t.splitlines())
+        return t
+
+    old_raw = (old_content or "").strip()
+    new_raw = (new_content or "").strip()
+    if not old_raw:
+        return canonical_md, False, "empty_old_content"
+    if old_raw == new_raw:
+        return canonical_md, True, "unchanged"
+
+    # Try decorated form first, then raw form
+    for old_cand, new_cand in ((_decorate(old_raw), _decorate(new_raw)), (old_raw, new_raw)):
+        if old_cand and canonical_md.count(old_cand) == 1:
+            return canonical_md.replace(old_cand, new_cand, 1), True, "exact_patch"
+
+    # Whitespace-collapsed regex match fallback for single unique occurrence
+    tokens = [re.escape(tok) for tok in old_raw.split()]
+    if len(tokens) >= 3:
+        pat = re.compile(r"\s+".join(tokens))
+        matches = list(pat.finditer(canonical_md))
+        if len(matches) == 1:
+            m = matches[0]
+            rep = _decorate(new_raw) if role in ("header", "caption", "footnote") and canonical_md[max(0, m.start() - 4):m.start()].strip() in ("###", "*", ">") else new_raw
+            return canonical_md[: m.start()] + rep + canonical_md[m.end() :], True, "whitespace_patch"
+
+    return canonical_md, False, "not_uniquely_matched"
 
 
 # ======================================================================
@@ -2860,9 +3215,10 @@ class BookCursor:
                 f"\n<!-- book:{self.book_id} pdf_page:{pdoc['pdf_page']} printed_page:{p_label} "
                 f"headers:{pdoc.get('running_headers', [])} -->\n"
             )
-            if pdoc.get("polished_markdown"):
-                md_lines.append(pdoc["polished_markdown"].strip() + "\n")
-                for blk in pdoc.get("blocks", []):
+            canon_or_polished = (pdoc.get("canonical_markdown") or pdoc.get("polished_markdown") or "").strip()
+            if canon_or_polished:
+                md_lines.append(canon_or_polished + "\n")
+                for blk in get_effective_page_blocks(pdoc):
                     if blk.get("role") == "table" and blk.get("content"):
                         all_tables.append(
                             {

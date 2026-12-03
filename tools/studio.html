@@ -381,11 +381,13 @@
         </select>
       </div>
       <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+        <span id="canonicalBadge" class="tag verified" style="display:none;background:#065f46;color:#a7f3d0;" title="Manual Raw MD is locked as Canonical source for 768-d Search, Tables & Reader">CANONICAL MD</span>
         <span id="polishBadge" class="tag decoded" style="display:none;">POLISHED</span>
         <button id="btnDecodeChanged" class="active-mode" title="Re-OCR ONLY new, undecoded, moved/resized, or role-changed blocks (keeps unchanged blocks & your saved layout)">Decode Changed</button>
         <button id="btnDecodePage" class="primary" title="Re-OCR ALL blocks on this page using your current saved layout (never resets your layout boxes)">Decode Page</button>
         <button id="btnRationalizePage" class="warn" title="Ask the Rationalization Agent: 'Does this page layout, reading order, and Markdown make sense?' Proposes confirmable fixes without auto-clobbering.">Rationalize</button>
         <button id="btnPolishPage" title="Fast text-only LLM pass to normalize headings, TOC lists, & table alignment (with safety guards)">Polish MD</button>
+        <button id="btnResetCanonical" style="display:none;" title="Discard manual Canonical Raw MD override and re-derive cleanly from Blocks">Reset Raw MD</button>
         <button id="btnRevertPolish" style="display:none;" title="Revert to raw per-block assembled Markdown">Revert Raw</button>
         <button id="btnQuickVerify" class="ok" title="Mark page as Verified ✓ immediately (Shortcut: V)">&#10003; Verify</button>
         <button id="btnSaveAll" title="Save text edits & layout">Save Edits</button>
@@ -411,6 +413,7 @@
         <span style="font-size:11px;color:var(--muted);">Drag cards to reorder:</span>
         <button onclick="autoSortLayoutBlocks('two_col')" style="padding:3px 8px;font-size:11px;" title="Sort left column top-to-bottom, then right column">Auto-Sort 2-Col</button>
         <button onclick="autoSortLayoutBlocks('top_down')" style="padding:3px 8px;font-size:11px;" title="Sort strictly top-to-bottom">Top&rarr;Bottom</button>
+        <button id="btnMergeTableBlocks" onclick="mergeSelectedTableBlocks()" style="padding:3px 8px;font-size:11px;" title="Select 2+ split table boxes on the canvas (Multi-Select or Shift+Click) to stitch them into one table with automatic duplicate-header removal">Merge Tables</button>
         <label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;color:var(--muted);margin-left:auto;">
           <input type="checkbox" id="chkBlockThumbs" checked onchange="renderBlockEditor()"> Thumbs
         </label>
@@ -457,6 +460,29 @@
     <button onclick="document.getElementById('logDrawer').classList.remove('open')" style="padding:2px 6px;font-size:10px;">Close</button>
   </div>
   <pre id="logPre"></pre>
+</div>
+
+<div class="modal-backdrop" id="canonicalChoiceModal">
+  <div class="modal-card" style="max-width:480px;">
+    <div style="font-size:15px;font-weight:700;color:#fff;margin-bottom:6px;">Canonical Raw MD Is Locked</div>
+    <p id="canonicalChoiceDesc" style="font-size:12px;color:var(--muted);line-height:1.5;margin-bottom:12px;">
+      This page has manual <b>Raw MD</b> edits (used by 768-d Search, Tables &amp; Reader). How should this block update handle your Canonical Raw MD?
+    </p>
+    <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
+      <button id="btnCanonPatch" class="primary" style="text-align:left;padding:8px 10px;">
+        <b>Patch into Raw MD</b><br><span style="font-size:10.5px;opacity:0.85;">Replace only the updated block's text inside Raw MD; keep your other edits intact.</span>
+      </button>
+      <button id="btnCanonKeep" style="text-align:left;padding:8px 10px;">
+        <b>Keep Raw MD Untouched</b><br><span style="font-size:10.5px;color:var(--muted);">Update the block store only; leave your Canonical Raw MD exactly as-is.</span>
+      </button>
+      <button id="btnCanonReset" class="danger" style="text-align:left;padding:8px 10px;">
+        <b>Discard Raw MD &amp; Rebuild from Blocks</b><br><span style="font-size:10.5px;opacity:0.85;">Unlock Canonical Raw MD and re-derive page Markdown from Blocks.</span>
+      </button>
+    </div>
+    <div style="display:flex;justify-content:flex-end;">
+      <button id="btnCanonCancel" style="font-size:11px;">Cancel</button>
+    </div>
+  </div>
 </div>
 
 <div class="modal-backdrop" id="corpusModal">
@@ -1796,11 +1822,47 @@ function updateQueueBanner() {
   updateDecodeChangedButton();
 }
 
+function askCanonicalAction(contextMsg) {
+  return new Promise((resolve) => {
+    const modal = document.getElementById("canonicalChoiceModal");
+    const desc = document.getElementById("canonicalChoiceDesc");
+    if (!modal) return resolve("keep");
+    if (desc && contextMsg) desc.innerHTML = contextMsg;
+    modal.classList.add("open");
+    const done = (val) => {
+      modal.classList.remove("open");
+      resolve(val);
+    };
+    document.getElementById("btnCanonPatch").onclick = () => done("patch");
+    document.getElementById("btnCanonKeep").onclick = () => done("keep");
+    document.getElementById("btnCanonReset").onclick = () => done("reset");
+    document.getElementById("btnCanonCancel").onclick = () => done(null);
+  });
+}
+
 async function enqueueDecode(blockId = null, onlyChanged = false) {
   if (!state.bookId || !state.currentPage) return;
   if (state.dirtyLayout) await saveLayoutEdits();
 
-  const item = { bookId: state.bookId, page: state.currentPage, blockId: blockId || null, onlyChanged: !!onlyChanged };
+  let canonicalAction = "keep";
+  if (state.pageData?.decoded?.canonical_markdown) {
+    const lbl = blockId
+      ? `re-OCR'ing <b>${esc(blockId)}</b>`
+      : (onlyChanged ? "running <b>Decode Changed</b>" : "running <b>Decode Page (Full)</b>");
+    const choice = await askCanonicalAction(
+      `This page has manual <b>Canonical Raw MD</b> edits (used by Search, Tables &amp; Reader).<br>How should ${lbl} handle your Raw MD?`
+    );
+    if (!choice) return;
+    canonicalAction = choice;
+  }
+
+  const item = {
+    bookId: state.bookId,
+    page: state.currentPage,
+    blockId: blockId || null,
+    onlyChanged: !!onlyChanged,
+    canonicalAction,
+  };
   const keyOf = (x) => `${x.bookId}:${x.page}:${x.blockId || (x.onlyChanged ? "changed" : "*")}`;
   const k = keyOf(item);
 
@@ -1826,8 +1888,10 @@ async function processDecodeQueue() {
     updateQueueBanner();
     try {
       const payload = item.blockId
-        ? { block_id: item.blockId }
-        : (item.onlyChanged ? { only_changed: true } : { force: true });
+        ? { block_id: item.blockId, canonical_action: item.canonicalAction || "keep" }
+        : (item.onlyChanged
+            ? { only_changed: true, canonical_action: item.canonicalAction || "keep" }
+            : { force: true, canonical_action: item.canonicalAction || "keep" });
       const res = await api(`/api/books/${item.bookId}/page/${item.page}/decode`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1843,13 +1907,24 @@ async function processDecodeQueue() {
       if (state.bookId === item.bookId) {
         await loadBookPages(state.bookId);
       }
+      const cp = res.canonical_patch;
+      let patchNote = "";
+      if (cp?.action === "patch") {
+        if (cp.patched === true) patchNote = " [patched into Canonical MD]";
+        else if (cp.patched === false) patchNote = " [Canonical MD kept — block text not uniquely matched]";
+        else if (typeof cp.patched_count === "number") patchNote = ` [patched ${cp.patched_count} block(s) into Canonical MD]`;
+      } else if (cp?.action === "reset") {
+        patchNote = " [Canonical MD rebuilt from blocks]";
+      } else if (cp?.action === "keep") {
+        patchNote = " [Canonical MD kept untouched]";
+      }
       const doneLbl = item.blockId
         ? `p-${item.page}:${item.blockId}`
         : (item.onlyChanged
             ? `p-${item.page} (${res.decoded_count ?? "?"} changed decoded, ${res.skipped_count ?? 0} skipped)`
             : `p-${item.page}`);
       document.getElementById("jobLatestLog").textContent =
-        `Done ${doneLbl}` + (state.decodeQueue.length ? ` — ${state.decodeQueue.length} remaining in queue...` : "!");
+        `Done ${doneLbl}${patchNote}` + (state.decodeQueue.length ? ` — ${state.decodeQueue.length} remaining in queue...` : "!");
     } catch (e) {
       const errLbl = item.blockId ? `p-${item.page}:${item.blockId}` : `p-${item.page}`;
       document.getElementById("jobLatestLog").textContent = `Re-decode failed on ${errLbl}: ${e.message}`;
@@ -1997,9 +2072,14 @@ let _dragBlockId = null;
 
 function renderRightPane() {
   const md = state.pageData?.markdown || "";
-  const isPolished = Boolean(state.pageData?.decoded?.polished_markdown);
+  const isCanonical = Boolean((state.pageData?.decoded?.canonical_markdown || "").trim());
+  const isPolished = !isCanonical && Boolean(state.pageData?.decoded?.polished_markdown);
+  const cBadge = document.getElementById("canonicalBadge");
+  const cReset = document.getElementById("btnResetCanonical");
   const pBadge = document.getElementById("polishBadge");
   const revBtn = document.getElementById("btnRevertPolish");
+  if (cBadge) cBadge.style.display = isCanonical ? "inline-block" : "none";
+  if (cReset) cReset.style.display = isCanonical ? "inline-block" : "none";
   if (pBadge) pBadge.style.display = isPolished ? "inline-block" : "none";
   if (revBtn) revBtn.style.display = isPolished ? "inline-block" : "none";
 
@@ -2593,35 +2673,87 @@ document.getElementById("btnRevertPolish").onclick = async () => {
   document.getElementById("jobLatestLog").textContent = `Reverted p-${state.currentPage} to raw block Markdown.`;
 };
 
+document.getElementById("btnResetCanonical").onclick = async () => {
+  if (!state.bookId || !state.currentPage) return;
+  if (!confirm(`Discard your manual Canonical Raw MD override on p-${state.currentPage} and rebuild Raw MD cleanly from Blocks?`)) return;
+  const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/canonical`, { method: "DELETE" });
+  state.pageData.decoded = res.decoded;
+  state.pageData.markdown = res.markdown;
+  renderRightPane();
+  document.getElementById("jobLatestLog").textContent = `Reset p-${state.currentPage} Canonical MD back to block-derived Markdown.`;
+};
+
+async function mergeSelectedTableBlocks() {
+  if (!state.bookId || !state.currentPage) return;
+  const sel = Array.from(state.selectedBlockIds || []);
+  if (sel.length < 2) {
+    alert("Select 2 or more split table boxes on the canvas first (enable Multi-Select or hold Shift/Ctrl and click each table chunk), then click Merge Tables.");
+    return;
+  }
+  if (!confirm(`Merge ${sel.length} selected blocks (${sel.join(", ")}) into ONE Markdown table and automatically deduplicate repeated slice headers?`)) return;
+  if (state.dirtyLayout) await saveLayoutEdits();
+  const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/merge-table-blocks`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ block_ids: sel }),
+  });
+  state.selectedBlockIds = new Set();
+  await loadPage(state.currentPage);
+  document.getElementById("jobLatestLog").textContent =
+    `Merged ${res.merged_count} table chunks into ${res.merged_into} (headers deduplicated)!`;
+}
+
 document.getElementById("btnSaveAll").onclick = async () => {
   if (state.dirtyLayout) await saveLayoutEdits();
   const printedVal = document.getElementById("printedPageInput").value;
   const reviewStatus = document.getElementById("reviewStatusSelect").value;
   if (state.pageData?.decoded) {
+    const origById = {};
+    (state.pageData.decoded.blocks || []).forEach(b => { origById[b.id] = b.content || ""; });
     const editedBlocks = [];
+    let anyBlockEdited = false;
     document.querySelectorAll("#blockEditorList textarea").forEach(ta => {
       editedBlocks.push({ id: ta.dataset.id, content: ta.value });
+      if ((origById[ta.dataset.id] ?? "") !== ta.value) anyBlockEdited = true;
     });
     const rawMdEl = document.getElementById("mdRaw");
     const rawEdited = rawMdEl && rawMdEl.value !== (state.pageData.markdown || "");
+    const hasCanonical = Boolean((state.pageData.decoded.canonical_markdown || "").trim());
+
+    let canonicalAction = null;
+    if (!rawEdited && anyBlockEdited && hasCanonical) {
+      const choice = await askCanonicalAction(
+        `You edited block text on a page with locked <b>Canonical Raw MD</b>.<br>How should Save handle your Canonical Raw MD?`
+      );
+      if (!choice) return;
+      canonicalAction = choice;
+    }
+
     const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/content`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         blocks: editedBlocks,
         printed_page: printedVal ? parseInt(printedVal, 10) : null,
-        polished_markdown: rawEdited ? rawMdEl.value : null,
+        canonical_markdown: rawEdited ? rawMdEl.value : null,
+        canonical_action: canonicalAction,
         review_status: reviewStatus,
       })
     });
     state.pageData.decoded = res.decoded;
     state.pageData.markdown = res.markdown;
     renderRightPane();
+    const cp = res.canonical_patch;
+    let extra = rawEdited ? " [Canonical Raw MD saved -> Search/Tables/Reader]" : "";
+    if (cp?.action === "patch") extra = ` [patched ${cp.patched_count ?? 0} block(s) into Canonical MD]`;
+    else if (cp?.action === "keep") extra = " [Canonical MD kept untouched]";
+    else if (cp?.action === "reset") extra = " [Canonical MD rebuilt from blocks]";
+    document.getElementById("jobLatestLog").textContent = `Saved p-${state.currentPage} (${reviewStatus})${extra}!`;
   } else {
     await saveLayoutEdits();
+    document.getElementById("jobLatestLog").textContent = `Saved p-${state.currentPage} (${reviewStatus})!`;
   }
   await loadBookPages(state.bookId);
-  document.getElementById("jobLatestLog").textContent = `Saved p-${state.currentPage} (${reviewStatus})!`;
 };
 
 async function startBatch(mode) {
