@@ -72,6 +72,7 @@ from src.qa_agents import (
     heal_page_autonomous,
 )
 from src.rationalizer import apply_rationalization_fixes, rationalize_page
+from src.rules_chat import PAGE_CHARS, run_rules_chat_turn
 from src.semantic_index import DEFAULT_EMBED_URL, Embedder768, RulesKnowledgeBase
 
 BOOKS_DIR = ROOT / "books"
@@ -81,6 +82,7 @@ STUDIO_HTML = ROOT / "tools" / "studio.html"
 READER_HTML = ROOT / "tools" / "reader.html"
 GRAPH_2D_HTML = ROOT / "tools" / "graph_2d.html"
 GRAPH_3D_HTML = ROOT / "tools" / "graph_3d.html"
+CHAT_HTML = ROOT / "tools" / "chat.html"
 KB_PATH = KNOWLEDGE_DIR / "dnd_rules.db"
 IFTTT_RULES_PATH = KNOWLEDGE_DIR / "ifttt_rules.json"
 DEFAULT_VLM_URL = "http://192.168.0.9:11434"
@@ -2602,6 +2604,102 @@ def serve_graph_3d():
     if not GRAPH_3D_HTML.exists():
         raise HTTPException(status_code=404, detail="graph_3d.html not found")
     return GRAPH_3D_HTML.read_text(encoding="utf-8")
+
+
+@app.get("/chat", response_class=HTMLResponse)
+def serve_rules_chat():
+    if not CHAT_HTML.exists():
+        raise HTTPException(status_code=404, detail="chat.html not found")
+    return CHAT_HTML.read_text(encoding="utf-8")
+
+
+class RulesChatRequest(BaseModel):
+    messages: list[dict[str, str]]
+    book_ids: Optional[list[str]] = None
+    mode: str = "auto"  # auto | direct | map_reduce
+    max_pages: int = 5
+    plan_text: str = ""
+    narrative_text: str = ""
+    character_text: str = ""
+    history_summary: str = ""
+    model: str = "gemma4:latest"
+    ollama_url: str = DEFAULT_VLM_URL
+    embed_url: str = DEFAULT_EMBED_URL
+
+
+@app.get("/api/chat/books")
+def api_chat_books():
+    """Lists all books currently indexed in the 768-d Rules Knowledge Base."""
+    if not KB_PATH.exists():
+        return {"books": [], "page_chars": PAGE_CHARS}
+    kb = RulesKnowledgeBase(KB_PATH, embedder=get_cached_embedder(DEFAULT_EMBED_URL))
+    books: list[dict[str, Any]] = []
+    with kb._connect() as conn:
+        for r in conn.execute(
+            "SELECT book_id, COUNT(*) AS cnt FROM nodes GROUP BY book_id ORDER BY book_id"
+        ).fetchall():
+            bid = r["book_id"]
+            if not bid:
+                continue
+            meta = load_book_meta(WORKSPACE_DIR / bid, bid)
+            books.append({
+                "book_id": bid,
+                "display_title": meta.get("display_title") or bid.upper(),
+                "book_role": meta.get("book_role") or "core_rules",
+                "nodes": int(r["cnt"]),
+            })
+    return {"books": books, "page_chars": PAGE_CHARS}
+
+
+@app.get("/api/books/{book_id}/page/{pnum}/markdown")
+def api_get_page_markdown(book_id: str, pnum: int):
+    """Returns canonical rendered Markdown for a single decoded page (used by /chat inline citation drawer)."""
+    dirs = get_book_dirs(book_id)
+    dpath = dirs["decoded"] / f"decoded_p-{pnum}.json"
+    if not dpath.exists():
+        raise HTTPException(status_code=404, detail=f"Decoded page p-{pnum} not found for {book_id}")
+    pdoc = json.loads(dpath.read_text(encoding="utf-8"))
+    printed_p = pdoc.get("printed_page") or pnum
+    return {
+        "ok": True,
+        "book_id": book_id,
+        "pdf_page": pnum,
+        "printed_page": printed_p,
+        "running_headers": pdoc.get("running_headers") or [],
+        "is_canonical": bool((pdoc.get("canonical_markdown") or "").strip()),
+        "markdown": render_page_markdown(pdoc),
+        "studio_url": f"/?book={book_id}&page={pnum}",
+        "reader_url": f"/reader?book={book_id}",
+    }
+
+
+@app.post("/api/chat")
+def api_rules_chat(req: RulesChatRequest):
+    """Grounded multi-shot Rules & Campaign Chat under the 10-page context budget (5p rules + 4x1p slots + 1p sys/out)."""
+    if not KB_PATH.exists():
+        raise HTTPException(status_code=400, detail="Rules Knowledge Base not built yet. Run Rebuild Index in Studio first.")
+    cli = OllamaClient(req.ollama_url, timeout_s=240)
+    if not cli.is_reachable():
+        raise HTTPException(status_code=503, detail=f"LAN LLM server not reachable at {req.ollama_url}")
+    model = cli.resolve_model(req.model, ["gemma4:latest", "qwen2.5-coder:latest"])
+    kb = RulesKnowledgeBase(KB_PATH, embedder=get_cached_embedder(req.embed_url))
+    try:
+        return run_rules_chat_turn(
+            messages=req.messages,
+            kb=kb,
+            workspace_dir=WORKSPACE_DIR,
+            llm_client=cli,
+            model=model,
+            book_ids=req.book_ids,
+            mode=req.mode,
+            max_pages=req.max_pages,
+            plan_text=req.plan_text,
+            narrative_text=req.narrative_text,
+            character_text=req.character_text,
+            history_summary=req.history_summary,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.put("/api/books/{book_id}/meta")

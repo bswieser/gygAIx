@@ -33,6 +33,7 @@ class TestHeadlessUIRendering(unittest.TestCase):
             ("reader", f"{SERVER_URL}/reader"),
             ("graph_2d", f"{SERVER_URL}/graph"),
             ("graph_3d", f"{SERVER_URL}/graph3d"),
+            ("chat", f"{SERVER_URL}/chat"),
         ]
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
@@ -69,6 +70,11 @@ class TestHeadlessUIRendering(unittest.TestCase):
                         self.assertGreaterEqual(page.locator("canvas, svg").count(), 1)
                     elif name == "graph_3d":
                         self.assertGreaterEqual(page.locator("canvas").count(), 1)
+                    elif name == "chat":
+                        self.assertEqual(page.locator("#chatInput").count(), 1)
+                        self.assertEqual(page.locator("#btnSend").count(), 1)
+                        self.assertEqual(page.locator("#budgetBar").count(), 1)
+                        self.assertEqual(page.locator("#slotCharacter").count(), 1)
                     page.close()
             finally:
                 browser.close()

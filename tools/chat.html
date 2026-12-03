@@ -1,0 +1,738 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gygAIx — Rules &amp; DM Chat</title>
+  <style>
+    :root {
+      --bg: #0f131a;
+      --panel: #161c26;
+      --panel2: #1c2432;
+      --border: #2a3446;
+      --text: #e6edf7;
+      --muted: #93a3bc;
+      --accent: #38bdf8;
+      --teal: #2dd4bf;
+      --warn: #f59e0b;
+      --good: #34d399;
+      --purple: #a78bfa;
+      --rose: #fb7185;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+    }
+    header {
+      height: 50px; background: var(--panel); border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; gap: 10px; padding: 0 14px; flex-shrink: 0;
+    }
+    .brand { font-weight: 800; letter-spacing: .3px; color: #fff; font-size: 14px; margin-right: 4px; }
+    .nav-tabs { display: flex; gap: 4px; background: #0b0f15; padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
+    .nav-tab {
+      color: var(--muted); text-decoration: none; font-size: 12px; font-weight: 600;
+      padding: 5px 10px; border-radius: 6px; transition: .15s;
+    }
+    .nav-tab:hover { color: #fff; background: #1e2636; }
+    .nav-tab.active { background: var(--accent); color: #08111e; }
+    .spacer { flex: 1; }
+    select, input, button, textarea {
+      background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; font-size: 12px; font-family: inherit;
+    }
+    select, input, button { padding: 5px 9px; }
+    button { cursor: pointer; font-weight: 600; }
+    button:hover:not(:disabled) { border-color: var(--accent); color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary { background: var(--accent); color: #07101c; border-color: var(--accent); }
+    button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+    button.danger { background: #450a0a; border-color: #dc2626; color: #fecaca; }
+
+    /* 10-Page Context Budget Strip */
+    .budget-bar {
+      background: #0c1018; border-bottom: 1px solid var(--border);
+      padding: 6px 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      font-size: 11px; flex-shrink: 0;
+    }
+    .bpill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 8px; border-radius: 999px; background: #151c29; border: 1px solid #263144;
+      color: #cbd5e1; font-family: Consolas, monospace; font-size: 11px;
+    }
+    .bdot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+
+    /* Main 2-Pane Workspace */
+    .workspace { flex: 1; display: grid; grid-template-columns: 1fr 410px; min-height: 0; }
+    .chat-col { display: flex; flex-direction: column; min-height: 0; background: #0d1117; }
+    .books-bar {
+      padding: 8px 14px; background: #111620; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex-shrink: 0; font-size: 11.5px;
+    }
+    .book-chip {
+      padding: 3px 9px; border-radius: 999px; border: 1px solid #334155; background: #161f2e;
+      color: #cbd5e1; cursor: pointer; font-size: 11px; font-weight: 600;
+    }
+    .book-chip.sel { background: #1d3a5f; border-color: var(--accent); color: #e0f2fe; }
+
+    .chat-feed {
+      flex: 1; overflow-y: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 14px;
+    }
+    .empty-hero {
+      max-width: 680px; margin: 28px auto; text-align: center; color: var(--muted);
+    }
+    .empty-hero h2 { color: #fff; margin-bottom: 8px; font-size: 20px; }
+    .empty-hero p { font-size: 13px; line-height: 1.55; margin-bottom: 16px; }
+    .starter-grid { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+    .starter-btn {
+      background: #141c2b; border: 1px solid #2b384f; color: #dbeafe;
+      padding: 7px 12px; border-radius: 8px; font-size: 12px; font-weight: 500;
+    }
+    .starter-btn:hover { border-color: var(--accent); background: #1a2740; }
+
+    .msg { max-width: 880px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 6px; }
+    .msg-bubble {
+      padding: 12px 15px; border-radius: 10px; line-height: 1.6; font-size: 13.5px;
+      border: 1px solid var(--border);
+    }
+    .msg.user .msg-bubble {
+      background: #172554; border-color: #2563eb66; color: #eff6ff;
+      align-self: flex-end; max-width: 82%;
+    }
+    .msg.assistant .msg-bubble {
+      background: #141b26; border-color: #283549; color: #e6edf7;
+    }
+    .msg-role { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); }
+    .msg.user .msg-role { text-align: right; color: #93c5fd; }
+    .msg-meta {
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+      font-size: 11px; color: var(--muted); padding: 2px 4px;
+    }
+    .meta-tag {
+      padding: 2px 7px; border-radius: 999px; background: #1a2333; border: 1px solid #2d3b52;
+      font-size: 10.5px; color: #cbd5e1;
+    }
+    .meta-tag.mr { background: #3b1f6e; border-color: #a78bfa66; color: #ddd6fe; }
+    .meta-tag.direct { background: #134e4a; border-color: #2dd4bf55; color: #99f6e4; }
+    .cite-chip {
+      display: inline-block; padding: 1px 6px; margin: 0 2px; border-radius: 4px;
+      background: #1e3a5f; border: 1px solid #38bdf866; color: #bae6fd;
+      font-size: 11px; font-weight: 600; cursor: pointer; text-decoration: none;
+    }
+    .cite-chip:hover { background: var(--accent); color: #06101c; }
+
+    /* Rendered Markdown inside Chat & Preview */
+    .md-body h1, .md-body h2, .md-body h3 { color: #bae6fd; margin: 12px 0 6px; }
+    .md-body h1 { font-size: 18px; }
+    .md-body h2 { font-size: 15.5px; border-bottom: 1px solid #223045; padding-bottom: 3px; }
+    .md-body h3 { font-size: 14px; color: #ddd6fe; }
+    .md-body p { margin: 0 0 8px; }
+    .md-body ul, .md-body ol { margin: 4px 0 10px 20px; padding: 0; }
+    .md-body li { margin-bottom: 3px; }
+    .md-body blockquote {
+      margin: 8px 0; padding: 6px 10px; border-left: 3px solid var(--accent);
+      background: #0f1623; color: #cbd5e1; border-radius: 0 6px 6px 0;
+    }
+    .md-body table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 12px; }
+    .md-body th, .md-body td { border: 1px solid #2c3a50; padding: 5px 8px; text-align: left; }
+    .md-body th { background: #1b2537; color: #e2e8f0; font-weight: 700; }
+    .md-body tr:nth-child(even) td { background: #111824; }
+    .md-body code { background: #0b1019; padding: 1px 4px; border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; color: #7dd3fc; }
+    .md-body pre { background: #0b1019; padding: 10px; border-radius: 6px; overflow-x: auto; border: 1px solid #243044; }
+    .md-body img { max-width: 100%; border-radius: 6px; border: 1px solid var(--border); margin: 6px 0; }
+
+    /* Composer */
+    .composer {
+      padding: 12px 16px; background: var(--panel); border-top: 1px solid var(--border);
+      display: flex; gap: 8px; align-items: flex-end; flex-shrink: 0;
+    }
+    .composer textarea {
+      flex: 1; min-height: 44px; max-height: 150px; padding: 10px 12px; resize: vertical;
+      background: #0b1019; border: 1px solid #334155; font-size: 13px; line-height: 1.45;
+    }
+    .composer textarea:focus { outline: none; border-color: var(--accent); }
+
+    /* Right Inspector Drawer */
+    .right-pane {
+      background: var(--panel); border-left: 1px solid var(--border);
+      display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+    }
+    .r-tabs { display: flex; border-bottom: 1px solid var(--border); background: #111621; flex-shrink: 0; }
+    .r-tab {
+      flex: 1; padding: 9px 6px; text-align: center; font-size: 11.5px; font-weight: 700;
+      color: var(--muted); background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0;
+    }
+    .r-tab.sel { color: #fff; border-bottom-color: var(--accent); background: #161f2e; }
+    .r-body { flex: 1; overflow-y: auto; padding: 12px; display: none; }
+    .r-body.sel { display: block; }
+
+    .slot-card {
+      background: #111722; border: 1px solid var(--border); border-radius: 8px;
+      padding: 9px 10px; margin-bottom: 10px;
+    }
+    .slot-head {
+      display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px;
+      font-size: 11.5px; font-weight: 700;
+    }
+    .slot-meter { font-family: Consolas, monospace; font-size: 10.5px; color: var(--muted); }
+    .slot-card textarea {
+      width: 100%; min-height: 78px; padding: 7px 8px; resize: vertical;
+      background: #090d14; border: 1px solid #263144; font-family: Consolas, monospace; font-size: 11.5px; line-height: 1.4;
+    }
+    .src-card {
+      background: #111722; border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; margin-bottom: 8px; font-size: 12px;
+    }
+    .src-card:hover { border-color: var(--accent); }
+    .src-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
+    .src-snip { font-size: 11px; color: var(--muted); line-height: 1.4; margin-top: 4px; }
+    .mr-card {
+      background: #1a152b; border: 1px solid #4c1d95; border-radius: 8px;
+      padding: 8px 10px; margin-bottom: 8px; font-size: 11.5px;
+    }
+    .spinner {
+      display: inline-block; width: 12px; height: 12px; border: 2px solid #334155;
+      border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+
+<header>
+  <span class="brand">gygAIx &mdash; Rules &amp; DM Chat</span>
+  <nav class="nav-tabs">
+    <a class="nav-tab" href="/">Studio</a>
+    <a class="nav-tab" href="/reader">Manual Reader</a>
+    <a class="nav-tab" href="/graph">2D Graph</a>
+    <a class="nav-tab" href="/graph3d">3D Graph</a>
+    <a class="nav-tab active" href="/chat">Rules Chat</a>
+  </nav>
+  <span class="spacer"></span>
+  <label style="font-size:11.5px;color:var(--muted);display:inline-flex;align-items:center;gap:5px;">
+    Mode
+    <select id="modeSelect" title="Auto uses Direct 5-page lookup for focused queries and Map-Reduce when broad lists span >5 pages">
+      <option value="auto" selected>Auto (Direct / Map-Reduce)</option>
+      <option value="direct">Direct (5-Page Window)</option>
+      <option value="map_reduce">Map-Reduce (Multi-Page Scan)</option>
+    </select>
+  </label>
+  <label style="font-size:11.5px;color:var(--muted);display:inline-flex;align-items:center;gap:5px;">
+    Rules Budget
+    <select id="maxPagesSelect" title="Max full rulebook pages fed to Gemma in the Rules Context slot">
+      <option value="3">3 pages</option>
+      <option value="5" selected>5 pages (default)</option>
+      <option value="6">6 pages</option>
+      <option value="8">8 pages</option>
+    </select>
+  </label>
+  <button id="btnNewChat" onclick="resetChat()" title="Clear conversation messages and ephemeral summary (keeps Character / Narrative / Plan slots)">New Chat</button>
+</header>
+
+<div class="budget-bar" id="budgetBar">
+  <span style="font-weight:700;color:#fff;">10-Page Gemma Context Budget:</span>
+  <span class="bpill" id="bRules"><span class="bdot" style="background:var(--accent)"></span>Rules: 0.0 / 5p</span>
+  <span class="bpill" id="bPlan"><span class="bdot" style="background:var(--purple)"></span>Plan: 0.0 / 1p</span>
+  <span class="bpill" id="bNarr"><span class="bdot" style="background:var(--teal)"></span>Narrative: 0.0 / 1p</span>
+  <span class="bpill" id="bChar"><span class="bdot" style="background:var(--warn)"></span>Character: 0.0 / 1p</span>
+  <span class="bpill" id="bHist"><span class="bdot" style="background:var(--rose)"></span>History: 0.0 / 1p</span>
+  <span class="bpill" id="bTotal" style="margin-left:auto;border-color:#38bdf855;color:#bae6fd;">Total: 0.0 / 10p</span>
+</div>
+
+<div class="workspace">
+  <!-- LEFT: Multi-Shot Grounded Chat -->
+  <section class="chat-col">
+    <div class="books-bar" id="booksBar">
+      <span style="color:var(--muted);font-weight:600;">Books:</span>
+      <span style="color:var(--muted);font-size:11px;">Loading indexed books...</span>
+    </div>
+
+    <div class="chat-feed" id="chatFeed">
+      <div class="empty-hero" id="emptyHero">
+        <h2>Grounded AD&amp;D 1e Rules &amp; Campaign Chat</h2>
+        <p>
+          Combines <b>768-d semantic search + Rules Graph + Map-Reduce</b> to feed up to <b>5 full rulebook pages</b>
+          plus your <b>Character Profile</b>, <b>Journey Narrative</b>, <b>DM Plan</b>, and <b>Summarized History</b>
+          to local <code>gemma4</code>. Ask a broad question on Turn 1, then drill into any spell, table, or rule on Turn 2.
+        </p>
+        <div class="starter-grid">
+          <button class="starter-btn" onclick="useStarter(this.textContent)">List all Sage special fields of study and how much a sage costs</button>
+          <button class="starter-btn" onclick="useStarter(this.textContent)">How does turning undead work in AD&amp;D 1e?</button>
+          <button class="starter-btn" onclick="useStarter(this.textContent)">What are the morale check rules and modifiers in combat?</button>
+          <button class="starter-btn" onclick="useStarter(this.textContent)">What are my level 4 cleric spells?</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="composer">
+      <textarea id="chatInput" placeholder="Ask a rules question or declare an action (Enter to send, Shift+Enter for newline)..."></textarea>
+      <button id="btnSend" class="primary" style="height:44px;padding:0 18px;" onclick="sendMessage()">Send</button>
+    </div>
+  </section>
+
+  <!-- RIGHT: Context Slots, Sources & Inline Page Preview -->
+  <aside class="right-pane">
+    <div class="r-tabs">
+      <button class="r-tab sel" data-rtab="slots" onclick="switchRightTab('slots')">Context Slots (4&times;1p)</button>
+      <button class="r-tab" data-rtab="sources" onclick="switchRightTab('sources')">Sources (<span id="srcCount">0</span>)</button>
+      <button class="r-tab" data-rtab="preview" onclick="switchRightTab('preview')">Page Preview</button>
+    </div>
+
+    <!-- Tab 1: Editable 1-page Campaign & History Context Slots -->
+    <div class="r-body sel" id="rtab-slots">
+      <div class="slot-card">
+        <div class="slot-head">
+          <span style="color:var(--warn);">&#9876; Character Profile (1p budget)</span>
+          <span class="slot-meter" id="mChar">0.00 / 1.0p</span>
+        </div>
+        <textarea id="slotCharacter" placeholder="e.g. Aldric, Level 7 Cleric (WIS 16, HP 44, AC 2). Memorized Lv4: Cure Serious Wounds, Neutralize Poison. Equipment: +1 Mace, Plate Mail..."></textarea>
+      </div>
+
+      <div class="slot-card">
+        <div class="slot-head">
+          <span style="color:var(--teal);">&#128214; Journey Narrative (1p budget)</span>
+          <span class="slot-meter" id="mNarr">0.00 / 1.0p</span>
+        </div>
+        <textarea id="slotNarrative" placeholder="Rolling campaign log / current room &amp; situation (e.g. Party descended to Level 2 of the Moathouse; 4 ghouls emerged from the crypt)..."></textarea>
+      </div>
+
+      <div class="slot-card">
+        <div class="slot-head">
+          <span style="color:var(--purple);">&#128506; Session / DM Plan (1p budget)</span>
+          <span class="slot-meter" id="mPlan">0.00 / 1.0p</span>
+        </div>
+        <textarea id="slotPlan" placeholder="DM goals, upcoming encounter hooks, house rules, or ruling focus for this session..."></textarea>
+      </div>
+
+      <div class="slot-card">
+        <div class="slot-head">
+          <span style="color:var(--rose);">&#128172; Ephemeral History Summary (auto 1p)</span>
+          <span class="slot-meter" id="mHist">0.00 / 1.0p</span>
+        </div>
+        <textarea id="slotHistorySummary" placeholder="Auto-populated when older chat turns compact to stay inside the 1-page Immediate History budget (editable)."></textarea>
+      </div>
+    </div>
+
+    <!-- Tab 2: Retrieved Sources & Map-Reduce Trace -->
+    <div class="r-body" id="rtab-sources">
+      <div id="sourcesList" style="font-size:12px;color:var(--muted);">
+        Send a question to inspect the exact pages, 768-d/Graph hits, and Map-Reduce batches fed to <code>gemma4</code>.
+      </div>
+    </div>
+
+    <!-- Tab 3: Inline Canonical Page Preview -->
+    <div class="r-body" id="rtab-preview">
+      <div id="previewHeader" style="display:none;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:6px;">
+        <span id="previewTitle" style="font-weight:700;color:#fff;font-size:12.5px;"></span>
+        <div style="display:flex;gap:5px;">
+          <a id="previewReaderLink" href="/reader" target="_blank" style="font-size:11px;color:var(--accent);text-decoration:none;">Reader &nearr;</a>
+          <a id="previewStudioLink" href="/" target="_blank" style="font-size:11px;color:var(--teal);text-decoration:none;">Studio &nearr;</a>
+        </div>
+      </div>
+      <div id="previewBody" class="md-body" style="font-size:12.5px;color:var(--muted);">
+        Click any <code>[BOOK p. N]</code> citation chip in the chat or Sources tab to inspect the exact source page here.
+      </div>
+    </div>
+  </aside>
+</div>
+
+<script>
+const PAGE_CHARS = 3800;
+const state = {
+  books: [],
+  selectedBooks: new Set(), // empty = all indexed books
+  messages: [],             // [{role, content, meta?}]
+  lastSources: [],
+  busy: false,
+};
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function switchRightTab(tab) {
+  document.querySelectorAll(".r-tab").forEach(b => b.classList.toggle("sel", b.dataset.rtab === tab));
+  document.querySelectorAll(".r-body").forEach(d => d.classList.toggle("sel", d.id === "rtab-" + tab));
+}
+
+function updateSlotMeters(lastBudget = null) {
+  const cChar = (document.getElementById("slotCharacter").value || "").length;
+  const cNarr = (document.getElementById("slotNarrative").value || "").length;
+  const cPlan = (document.getElementById("slotPlan").value || "").length;
+  const cHistSum = (document.getElementById("slotHistorySummary").value || "").length;
+  const cMsgs = state.messages.reduce((acc, m) => acc + (m.content || "").length + 16, 0);
+  const cHist = Math.min(PAGE_CHARS, cHistSum + cMsgs);
+
+  const pChar = +(cChar / PAGE_CHARS).toFixed(2);
+  const pNarr = +(cNarr / PAGE_CHARS).toFixed(2);
+  const pPlan = +(cPlan / PAGE_CHARS).toFixed(2);
+  const pHist = lastBudget?.slots?.history ? lastBudget.slots.history.pages_used : +(cHist / PAGE_CHARS).toFixed(2);
+  const maxRulesP = parseInt(document.getElementById("maxPagesSelect").value || "5", 10);
+  const pRules = lastBudget?.slots?.rules ? lastBudget.slots.rules.pages_used : 0.0;
+  const totP = lastBudget ? lastBudget.total_pages_used : +(pRules + pPlan + pNarr + pChar + pHist).toFixed(2);
+  const totBud = maxRulesP + 5;
+
+  document.getElementById("mChar").textContent = `${pChar.toFixed(2)} / 1.0p (${cChar}c)`;
+  document.getElementById("mNarr").textContent = `${pNarr.toFixed(2)} / 1.0p (${cNarr}c)`;
+  document.getElementById("mPlan").textContent = `${pPlan.toFixed(2)} / 1.0p (${cPlan}c)`;
+  document.getElementById("mHist").textContent = `${pHist.toFixed(2)} / 1.0p`;
+
+  document.getElementById("bRules").innerHTML = `<span class="bdot" style="background:var(--accent)"></span>Rules: ${pRules.toFixed(1)} / ${maxRulesP}p`;
+  document.getElementById("bPlan").innerHTML = `<span class="bdot" style="background:var(--purple)"></span>Plan: ${pPlan.toFixed(1)} / 1p`;
+  document.getElementById("bNarr").innerHTML = `<span class="bdot" style="background:var(--teal)"></span>Narrative: ${pNarr.toFixed(1)} / 1p`;
+  document.getElementById("bChar").innerHTML = `<span class="bdot" style="background:var(--warn)"></span>Character: ${pChar.toFixed(1)} / 1p`;
+  document.getElementById("bHist").innerHTML = `<span class="bdot" style="background:var(--rose)"></span>History: ${pHist.toFixed(1)} / 1p`;
+  document.getElementById("bTotal").textContent = `Total: ${totP.toFixed(1)} / ${totBud}p`;
+}
+
+function loadSavedSlots() {
+  try {
+    document.getElementById("slotCharacter").value = localStorage.getItem("gygaix_chat_character") || "";
+    document.getElementById("slotNarrative").value = localStorage.getItem("gygaix_chat_narrative") || "";
+    document.getElementById("slotPlan").value = localStorage.getItem("gygaix_chat_plan") || "";
+  } catch (_) {}
+  updateSlotMeters();
+}
+
+["slotCharacter", "slotNarrative", "slotPlan", "slotHistorySummary"].forEach(id => {
+  document.getElementById(id).addEventListener("input", () => {
+    try {
+      if (id === "slotCharacter") localStorage.setItem("gygaix_chat_character", document.getElementById(id).value);
+      if (id === "slotNarrative") localStorage.setItem("gygaix_chat_narrative", document.getElementById(id).value);
+      if (id === "slotPlan") localStorage.setItem("gygaix_chat_plan", document.getElementById(id).value);
+    } catch (_) {}
+    updateSlotMeters();
+  });
+});
+document.getElementById("maxPagesSelect").addEventListener("change", () => updateSlotMeters());
+
+// Clean GFM Markdown renderer with clickable [BOOK p. N] citation chips
+function renderChatMarkdown(md, sources = []) {
+  const srcByPrinted = {};
+  (sources || []).forEach(s => {
+    srcByPrinted[`${(s.book_id || "").toUpperCase()}:${s.printed_page}`] = s;
+    srcByPrinted[`${(s.book_id || "").toUpperCase()}:${s.pdf_page}`] = s;
+  });
+
+  function inline(text) {
+    let s = esc(text);
+    // Images ![alt](assets/...)
+    s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, url) => `<img src="${url}" alt="${alt}" loading="lazy">`);
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    // Turn [BOOK p. N] citations into clickable preview chips
+    s = s.replace(/\[([A-Za-z0-9_-]{2,12})\s+p\.?\s*(\d+)\]/g, (full, bk, pno) => {
+      const key = `${bk.toUpperCase()}:${pno}`;
+      const hit = srcByPrinted[key];
+      const bookId = hit ? hit.book_id : bk.toLowerCase();
+      const pdfP = hit ? hit.pdf_page : pno;
+      return `<button type="button" class="cite-chip" onclick="openPagePreview('${esc(bookId)}', ${Number(pdfP)}, '${esc(bk.toUpperCase())} p. ${esc(pno)}')">${esc(bk.toUpperCase())} p. ${esc(pno)}</button>`;
+    });
+    return s;
+  }
+
+  const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let inCode = false, codeBuf = [];
+  let inTable = false, tableRows = [];
+  let listType = null;
+
+  function flushList() {
+    if (listType) { out.push(listType === "ol" ? "</ol>" : "</ul>"); listType = null; }
+  }
+  function flushTable() {
+    if (!inTable) return;
+    let t = "<table>";
+    tableRows.forEach((row, idx) => {
+      if (idx === 1 && /^[\s|:\-]+$/.test(row)) return;
+      const cells = row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => inline(c.trim()));
+      const tag = idx === 0 ? "th" : "td";
+      t += "<tr>" + cells.map(c => `<${tag}>${c}</${tag}>`).join("") + "</tr>";
+    });
+    t += "</table>";
+    out.push(t);
+    inTable = false; tableRows = [];
+  }
+
+  for (const raw of lines) {
+    const t = raw.trim();
+    if (t.startsWith("```")) {
+      flushList(); flushTable();
+      if (!inCode) { inCode = true; codeBuf = []; }
+      else { out.push(`<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`); inCode = false; }
+      continue;
+    }
+    if (inCode) { codeBuf.push(raw); continue; }
+    if (!t) { flushList(); flushTable(); continue; }
+    if (t.startsWith("|") && t.includes("|")) {
+      flushList(); inTable = true; tableRows.push(t); continue;
+    }
+    flushTable();
+    const mh = t.match(/^(#{1,3})\s+(.+)$/);
+    if (mh) { flushList(); out.push(`<h${mh[1].length}>${inline(mh[2])}</h${mh[1].length}>`); continue; }
+    if (t.startsWith("> ")) { flushList(); out.push(`<blockquote>${inline(t.slice(2))}</blockquote>`); continue; }
+    const mul = raw.match(/^\s*[-*+]\s+(.+)$/);
+    if (mul) {
+      if (listType !== "ul") { flushList(); out.push("<ul>"); listType = "ul"; }
+      out.push(`<li>${inline(mul[1])}</li>`); continue;
+    }
+    const mol = raw.match(/^\s*\d+[.)]\s+(.+)$/);
+    if (mol) {
+      if (listType !== "ol") { flushList(); out.push("<ol>"); listType = "ol"; }
+      out.push(`<li>${inline(mol[1])}</li>`); continue;
+    }
+    flushList();
+    out.push(`<p>${inline(t)}</p>`);
+  }
+  flushList(); flushTable();
+  if (inCode) out.push(`<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`);
+  return out.join("\n");
+}
+
+function renderBooksBar() {
+  const bar = document.getElementById("booksBar");
+  if (!state.books.length) {
+    bar.innerHTML = `<span style="color:var(--warn);">No indexed books found in knowledge/dnd_rules.db — run <b>Rebuild Index</b> in Studio first.</span>`;
+    return;
+  }
+  const allSel = state.selectedBooks.size === 0;
+  let html = `<span style="color:var(--muted);font-weight:600;">Scope:</span>`;
+  html += `<button class="book-chip ${allSel ? "sel" : ""}" onclick="toggleBookFilter('')">All Indexed (${state.books.length})</button>`;
+  for (const b of state.books) {
+    const sel = state.selectedBooks.has(b.book_id);
+    html += `<button class="book-chip ${sel ? "sel" : ""}" onclick="toggleBookFilter('${esc(b.book_id)}')" title="${esc(b.display_title)} (${b.nodes} indexed nodes)">${esc(b.book_id.toUpperCase())} (${b.nodes})</button>`;
+  }
+  bar.innerHTML = html;
+}
+
+function toggleBookFilter(bid) {
+  if (!bid) {
+    state.selectedBooks.clear();
+  } else if (state.selectedBooks.has(bid)) {
+    state.selectedBooks.delete(bid);
+  } else {
+    state.selectedBooks.add(bid);
+  }
+  renderBooksBar();
+}
+
+function renderChatFeed() {
+  const feed = document.getElementById("chatFeed");
+  const hero = document.getElementById("emptyHero");
+  if (state.messages.length === 0) {
+    if (hero) hero.style.display = "block";
+    feed.querySelectorAll(".msg").forEach(el => el.remove());
+    return;
+  }
+  if (hero) hero.style.display = "none";
+  feed.querySelectorAll(".msg").forEach(el => el.remove());
+
+  for (const m of state.messages) {
+    const wrap = document.createElement("div");
+    wrap.className = `msg ${m.role}`;
+    let metaHtml = "";
+    if (m.role === "assistant" && m.meta) {
+      const strat = m.meta.strategy_used === "map_reduce"
+        ? `<span class="meta-tag mr">Map-Reduce (${(m.meta.map_reduce_trace || []).length} batches, ${m.meta.stats?.pages_sent || 0}p)</span>`
+        : `<span class="meta-tag direct">Direct (${m.meta.stats?.pages_sent || 0} full pages)</span>`;
+      const rq = (m.meta.rewritten_query && m.meta.rewritten_query !== m.meta.orig_query)
+        ? `<span class="meta-tag" title="Rewritten standalone search query">Search: "${esc(m.meta.rewritten_query)}"</span>`
+        : "";
+      const timing = `<span class="meta-tag">${m.meta.stats?.elapsed_s || "?"}s &middot; ${m.meta.stats?.eval_tokens || 0} tok</span>`;
+      const chips = (m.meta.sources || []).slice(0, 6).map(s =>
+        `<button type="button" class="cite-chip" onclick="openPagePreview('${esc(s.book_id)}', ${s.pdf_page}, '${esc(s.label)}')">${esc(s.label)}</button>`
+      ).join("");
+      metaHtml = `<div class="msg-meta">${strat}${rq}${timing}${chips}</div>`;
+    }
+    const bodyHtml = m.role === "assistant"
+      ? `<div class="md-body">${renderChatMarkdown(m.content, m.meta?.sources || [])}</div>`
+      : esc(m.content).replace(/\n/g, "<br>");
+    wrap.innerHTML = `
+      <div class="msg-role">${m.role === "user" ? "You" : "gygAIx Rules DM"}</div>
+      <div class="msg-bubble">${bodyHtml}</div>
+      ${metaHtml}
+    `;
+    feed.appendChild(wrap);
+  }
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function renderSourcesDrawer(resp) {
+  const list = document.getElementById("sourcesList");
+  const sources = resp?.sources || [];
+  const trace = resp?.map_reduce_trace || [];
+  document.getElementById("srcCount").textContent = String(sources.length);
+  if (!sources.length) {
+    list.innerHTML = `<p style="color:var(--muted);">No rulebook pages were matched for the last turn.</p>`;
+    return;
+  }
+  let html = "";
+  if (trace.length) {
+    html += `<div style="font-size:11px;font-weight:700;color:var(--purple);text-transform:uppercase;margin-bottom:6px;">Map-Reduce Scan (${trace.length} batches)</div>`;
+    for (const b of trace) {
+      html += `
+        <div class="mr-card">
+          <div style="display:flex;justify-content:space-between;font-weight:700;color:#ddd6fe;margin-bottom:3px;">
+            <span>Batch #${b.batch}: ${esc((b.pages || []).join(", "))}</span>
+            <span>${b.elapsed_s}s ${b.relevant ? "&#10003;" : "(none)"}</span>
+          </div>
+          <div style="color:#cbd5e1;font-size:11px;white-space:pre-wrap;">${esc(b.extract || "")}</div>
+        </div>
+      `;
+    }
+  }
+  html += `<div style="font-size:11px;font-weight:700;color:var(--accent);text-transform:uppercase;margin:8px 0 6px;">Hydrated Rulebook Pages (${sources.length})</div>`;
+  for (const s of sources) {
+    const reasons = (s.reasons || []).map(r => `<span class="meta-tag">${esc(r)}</span>`).join(" ");
+    html += `
+      <div class="src-card">
+        <div class="src-head">
+          <strong style="color:#fff;">${esc(s.label)} <span style="color:var(--muted);font-weight:400;">(pdf p-${s.pdf_page})</span></strong>
+          <span style="font-family:Consolas,monospace;font-size:11px;color:var(--good);">score ${s.score}</span>
+        </div>
+        <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:5px;">${reasons}</div>
+        <div class="src-snip">${esc(s.snippet || "")}...</div>
+        <div style="display:flex;gap:8px;margin-top:6px;">
+          <button style="padding:2px 8px;font-size:11px;" onclick="openPagePreview('${esc(s.book_id)}', ${s.pdf_page}, '${esc(s.label)}')">Preview Page</button>
+          <a href="${esc(s.reader_url)}" target="_blank" style="font-size:11px;color:var(--accent);align-self:center;">Reader &nearr;</a>
+          <a href="${esc(s.studio_url)}" target="_blank" style="font-size:11px;color:var(--teal);align-self:center;">Studio &nearr;</a>
+        </div>
+      </div>
+    `;
+  }
+  list.innerHTML = html;
+}
+
+async function openPagePreview(bookId, pdfPage, label) {
+  switchRightTab("preview");
+  const hdr = document.getElementById("previewHeader");
+  const title = document.getElementById("previewTitle");
+  const body = document.getElementById("previewBody");
+  hdr.style.display = "flex";
+  title.textContent = `Loading ${label || bookId + " p-" + pdfPage}...`;
+  body.innerHTML = `<span class="spinner"></span> Loading page Markdown...`;
+  try {
+    const r = await fetch(`/api/books/${encodeURIComponent(bookId)}/page/${Number(pdfPage)}/markdown`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    title.textContent = `${bookId.toUpperCase()} p. ${data.printed_page} (pdf p-${data.pdf_page})` + (data.is_canonical ? " [Canonical MD]" : "");
+    document.getElementById("previewReaderLink").href = data.reader_url || `/reader?book=${encodeURIComponent(bookId)}`;
+    document.getElementById("previewStudioLink").href = data.studio_url || `/?book=${encodeURIComponent(bookId)}&page=${data.pdf_page}`;
+    body.innerHTML = renderChatMarkdown(data.markdown || "", []);
+  } catch (e) {
+    title.textContent = `Could not load ${label}`;
+    body.innerHTML = `<p style="color:var(--rose);">Error loading page preview: ${esc(e.message)}</p>`;
+  }
+}
+
+function useStarter(txt) {
+  document.getElementById("chatInput").value = txt;
+  sendMessage();
+}
+
+function resetChat() {
+  state.messages = [];
+  state.lastSources = [];
+  document.getElementById("slotHistorySummary").value = "";
+  document.getElementById("srcCount").textContent = "0";
+  document.getElementById("sourcesList").innerHTML = `<p style="color:var(--muted);">Chat cleared. Send a question to populate sources.</p>`;
+  renderChatFeed();
+  updateSlotMeters();
+}
+
+async function sendMessage() {
+  if (state.busy) return;
+  const inp = document.getElementById("chatInput");
+  const q = (inp.value || "").trim();
+  if (!q) return;
+
+  state.busy = true;
+  document.getElementById("btnSend").disabled = true;
+  inp.value = "";
+  state.messages.push({ role: "user", content: q });
+  renderChatFeed();
+
+  // Add temporary thinking bubble
+  const feed = document.getElementById("chatFeed");
+  const waitEl = document.createElement("div");
+  waitEl.className = "msg assistant";
+  waitEl.id = "pendingReply";
+  waitEl.innerHTML = `
+    <div class="msg-role">gygAIx Rules DM</div>
+    <div class="msg-bubble" style="color:var(--muted);display:flex;align-items:center;gap:8px;">
+      <span class="spinner"></span> Searching 768-d + Rules Graph, hydrating pages, and synthesizing with <code>gemma4</code>...
+    </div>
+  `;
+  feed.appendChild(waitEl);
+  feed.scrollTop = feed.scrollHeight;
+
+  try {
+    const payload = {
+      messages: state.messages.map(m => ({ role: m.role, content: m.content })),
+      book_ids: state.selectedBooks.size ? Array.from(state.selectedBooks) : null,
+      mode: document.getElementById("modeSelect").value,
+      max_pages: parseInt(document.getElementById("maxPagesSelect").value || "5", 10),
+      plan_text: document.getElementById("slotPlan").value || "",
+      narrative_text: document.getElementById("slotNarrative").value || "",
+      character_text: document.getElementById("slotCharacter").value || "",
+      history_summary: document.getElementById("slotHistorySummary").value || "",
+    };
+    const r = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
+
+    if (typeof data.history_summary === "string") {
+      document.getElementById("slotHistorySummary").value = data.history_summary;
+    }
+    state.lastSources = data.sources || [];
+    state.messages.push({
+      role: "assistant",
+      content: data.reply_markdown || "(empty response)",
+      meta: { ...data, orig_query: q },
+    });
+    waitEl.remove();
+    renderChatFeed();
+    renderSourcesDrawer(data);
+    updateSlotMeters(data.budget);
+  } catch (e) {
+    waitEl.remove();
+    state.messages.push({
+      role: "assistant",
+      content: `**Chat Error:** ${e.message}`,
+      meta: null,
+    });
+    renderChatFeed();
+  } finally {
+    state.busy = false;
+    document.getElementById("btnSend").disabled = false;
+    inp.focus();
+  }
+}
+
+document.getElementById("chatInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendMessage();
+  }
+});
+
+async function init() {
+  loadSavedSlots();
+  try {
+    const r = await fetch("/api/chat/books");
+    const data = await r.json();
+    state.books = data.books || [];
+  } catch (_) {
+    state.books = [];
+  }
+  renderBooksBar();
+}
+init();
+</script>
+</body>
+</html>
