@@ -20,6 +20,7 @@ import networkx as nx
 import numpy as np
 
 from src.book_cursor import OllamaClient, extract_inline_subtopic, get_effective_page_blocks
+from src.factoid_graph import extract_factoid_5w1h_edges
 from src.table_intent import classify_table_intent
 
 METANYMS_PATH = Path(__file__).parent / "metanyms.json"
@@ -226,6 +227,7 @@ def build_semantic_chunks(
             cats = _classify_categories(f"{title} {' '.join(current_rule['breadcrumb'])} {text}", cfg)
             themes = _classify_themes(f"{title} {' '.join(current_rule['breadcrumb'])} {text}", cfg)
             mets = _extract_metanyms(f"{title} {text}", cfg)
+            sdata_rule = {"properties": dict(current_rule["properties"])} if current_rule.get("properties") else None
             node = {
                 "id": nid,
                 "book_id": book_id,
@@ -239,7 +241,7 @@ def build_semantic_chunks(
                 "metanyms": mets,
                 "intent": _infer_intent("rule", title, current_rule["breadcrumb"], text),
                 "content_markdown": text,
-                "structured_data": None,
+                "structured_data": sdata_rule,
                 "citation": {
                     "book_id": book_id,
                     "printed_pages": sorted(set(current_rule["printed_pages"])),
@@ -421,22 +423,39 @@ def build_semantic_chunks(
                 current_rule["parts"].append(joined)
             else:
                 current_rule["parts"].append(content)
+            if role == "property_list" and isinstance(blk.get("structured_kv"), dict):
+                current_rule.setdefault("properties", {}).update(blk["structured_kv"])
             current_rule["printed_pages"].append(printed_p)
             current_rule["pdf_pages"].append(pdf_p)
             current_rule["source_blocks"].append(blk["id"])
 
     flush_rule()
 
-    # 3. Build Sequential & Cross-Reference Semantic Graph Edges
+    # 3. Build Sequential, Same-Page Adjacency (`NEXT_ON_PAGE`), & Cross-Reference Semantic Graph Edges
     content_nodes = [n for n in nodes if n["node_type"] != "glossary_term"]
     for i in range(len(content_nodes) - 1):
+        u, v = content_nodes[i], content_nodes[i + 1]
         edges.append(
             {
-                "source": content_nodes[i]["id"],
-                "target": content_nodes[i + 1]["id"],
+                "source": u["id"],
+                "target": v["id"],
                 "type": "NEXT_IN_BOOK",
             }
         )
+        # Same-page & same-section structural adjacency enables 1-hop heat diffusion
+        # (headers/footnotes/tables in the same section travel together, NEVER bleeding into unrelated columns!)
+        u_pdfs = set(u.get("pdf_pages") or [])
+        v_pdfs = set(v.get("pdf_pages") or [])
+        u_bc = (u.get("breadcrumb") or [""])[0].strip().lower()
+        v_bc = (v.get("breadcrumb") or [""])[0].strip().lower()
+        if u_pdfs and (u_pdfs & v_pdfs) and (u_bc == v_bc or not u_bc or not v_bc):
+            edges.append(
+                {
+                    "source": u["id"],
+                    "target": v["id"],
+                    "type": "NEXT_ON_PAGE",
+                }
+            )
 
     # Link explicit cross-references harvested by BookCursor
     title_lookup = {n["title"].lower(): n["id"] for n in nodes}
@@ -461,8 +480,7 @@ def build_semantic_chunks(
                 }
             )
 
-    # Emit CROSS_BOOK_REF edges (e.g., PHB, p. 120 / Monster Manual) and Taxonomy Graph edges
-    # (Categories, Themes, & Index Topics live cleanly in the Graph + metadata filters instead of diluting 768-d vectors!)
+    # Emit CROSS_BOOK_REF, Index Topics, and Content-Agnostic Typed 5W+1H Factoid Edges (ADR-012)
     page_topics_map = (book_map or {}).get("page_topics") or {}
     for n in nodes:
         for cb_target in _extract_cross_book_refs(n["content_markdown"], book_id):
@@ -471,6 +489,8 @@ def build_semantic_chunks(
             edges.append({"source": n["id"], "target": f"category:{cat}", "type": "IN_CATEGORY"})
         for th in n.get("themes") or []:
             edges.append({"source": n["id"], "target": f"theme:{th}", "type": "HAS_THEME"})
+        # ADR-012: Low-degree typed 5W+1H factoid edges (WHO/WHAT/WHERE/WHEN/WHY/HOW)
+        edges.extend(extract_factoid_5w1h_edges(n))
         # Link chunk to authentic back-of-book Index topics mapped to its printed page(s)
         seen_topics: set[str] = set()
         for pg in n.get("pages") or []:
@@ -672,11 +692,11 @@ class RulesKnowledgeBase:
             else:
                 prepared.append((node, target_model, b""))
                 to_embed_indices.append(idx)
+                # ADR-011: Clean verbatim embeddings (zero stored synonym/metanym bloat -> prevents cosine hubness!)
                 to_embed_texts.append(
                     f"{node['title']}\n"
                     f"Section: {' > '.join(node['breadcrumb'])}\n"
                     f"Intent: {node['intent']}\n"
-                    f"Metanyms: {', '.join(node['metanyms'])}\n"
                     f"{node['content_markdown'][:2500]}"
                 )
 
@@ -825,11 +845,11 @@ class RulesKnowledgeBase:
             else:
                 prepared.append((node, target_model, b""))
                 to_embed_indices.append(idx)
+                # ADR-011: Clean verbatim summary embeddings (no static synonym stuffing)
                 to_embed_texts.append(
                     f"Title: {node['title']}\n"
                     f"Section: {' > '.join(node.get('breadcrumb') or [])}\n"
                     f"Intent: {node.get('intent') or ''}\n"
-                    f"Keywords: {', '.join(node.get('metanyms') or [])}\n"
                     f"Content:\n{(node.get('content_markdown') or '')[:3000]}"
                 )
 

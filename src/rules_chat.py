@@ -27,6 +27,7 @@ from typing import Any, Optional
 
 from src.book_cursor import OllamaClient, resolve_pdf_page_from_anchors
 from src.chat_intent import analyze_chat_intent
+from src.heat_retriever import pack_hot_block_spans, retrieve_hot_chunks
 
 PAGE_CHARS = 3800  # ~1 dense printed AD&D 1e page (~950 tokens)
 SLOT_BUDGETS_PAGES = {
@@ -425,112 +426,47 @@ _ORDINAL_TEXT_MAP: dict[int, tuple[str, str]] = {
 }
 
 
-def _probe_class_spell_nodes(
-    kb: Any,
-    effective_class: str,
-    target_spell_levels: list[int],
-    book_ids: Optional[list[str]] = None,
-) -> list[dict[str, Any]]:
+def _build_role_sub_queries(intent_info: dict[str, Any], rewritten_q: str) -> list[dict[str, Any]]:
     """
-    Deterministic <2ms SQLite probe for authoritative class spell lists, spells-per-day tables,
-    ability bonus-spell tables, and target spell-level headings so exact PHB tables never get
-    drowned out by cosine hubness or cross-book summary stacking.
+    Content-agnostic Multi-Query Role Decomposition (ADR-013):
+    Splits compound queries into surgical role sub-queries so progression tables,
+    catalog lists, and compared entities each get clean heat injection without crowding each other out.
     """
-    if not effective_class or not hasattr(kb, "_connect"):
-        return []
-    allowed = {b.strip().lower() for b in (book_ids or []) if b and b.strip()} or None
-    cls_low = effective_class.lower()
-    out: list[dict[str, Any]] = []
-    try:
-        with kb._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, book_id, node_type, title, pages_json, citation_json, content_markdown, structured_data_json "
-                "FROM nodes WHERE node_type IN ('table', 'rule') AND "
-                "(LOWER(title) LIKE ? OR LOWER(content_markdown) LIKE ?)",
-                (f"%{cls_low}%", f"%{cls_low}%"),
-            ).fetchall()
-    except Exception:
-        return []
+    mode = intent_info.get("mode", "specific_drilldown")
+    eff_cls = intent_info.get("effective_class") or ""
+    char_p = intent_info.get("character_parsed") or {}
+    comp_ents = intent_info.get("compared_entities") or []
+    target_lvs = intent_info.get("target_spell_levels") or []
 
-    target_ord_tokens: list[str] = []
-    for lv in target_spell_levels or []:
-        o_num, o_word = _ORDINAL_TEXT_MAP.get(lv, (f"{lv}th", str(lv)))
-        target_ord_tokens.extend([f"{o_num} level", f"{o_word} level", f"spell level {lv}"])
+    if mode == "compare_contrast" and comp_ents:
+        subs = [{"role": f"compare:{e[:22]}", "query": e, "weight": 1.15} for e in comp_ents[:4]]
+        subs.append({"role": "compare_ctx", "query": rewritten_q, "weight": 0.65})
+        return subs
 
-    for r in rows:
-        bk = (r["book_id"] or "").lower()
-        if allowed and bk not in allowed:
-            continue
-        title = str(r["title"] or "")
-        t_low = title.lower()
-        md = str(r["content_markdown"] or "")
-        m_low = md.lower()
+    if mode == "character_available":
+        subs: list[dict[str, Any]] = []
+        if eff_cls:
+            lv_hint = f"level {char_p.get('level')}" if char_p.get("level") else "level"
+            subs.append({
+                "role": "progression_table",
+                "query": f"{eff_cls} {lv_hint} table usable bonus progression",
+                "weight": 1.0,
+            })
+        subs.append({"role": "eligible_catalog", "query": rewritten_q, "weight": 1.15})
+        return subs
 
-        # Skip rival-class headings that happen to mention "(Clerics)" or "cleric" (Druid, Paladin, Assassin, Psionics)
-        if cls_low == "cleric" and any(k in t_low for k in ("druid", "paladin", "ranger", "assassin", "magic-user", "illusionist")):
-            continue
-        if cls_low == "cleric" and "psionic" in m_low[:200]:
-            continue
+    if mode == "general_overview" and target_lvs and eff_cls:
+        ord_str = " ".join(
+            f"{_ORDINAL_TEXT_MAP[lv][0]} level {_ORDINAL_TEXT_MAP[lv][1]} level"
+            for lv in target_lvs[:3]
+            if lv in _ORDINAL_TEXT_MAP
+        )
+        return [
+            {"role": "catalog_table", "query": f"{eff_cls} {ord_str} table", "weight": 1.15},
+            {"role": "overview", "query": rewritten_q, "weight": 0.90},
+        ]
 
-        sc = 0.0
-        reason = ""
-        # 1. Exact Class Spells List Table (e.g. `**Clerics**` with `Bless | Augury | Animate Dead` or `Magic Missile`)
-        if r["node_type"] == "table" and cls_low in t_low and any(
-            k in m_low for k in ("bless", "cure light wounds", "magic missile", "burning hands", "entangle", "color spray")
-        ):
-            sc = 1.68
-            reason = "intent_probe:spell_list_table"
-        # 2. Spells Usable by Class and Level / Class Table I
-        elif r["node_type"] == "table" and ("spell level 1" in m_low or "spells usable" in m_low):
-            sc = 1.42
-            reason = "intent_probe:spells_per_day_table"
-        # 3. Wisdom Bonus Spells table for Clerics
-        elif cls_low == "cleric" and r["node_type"] == "table" and "wisdom" in t_low and "spell bonus" in m_low:
-            sc = 1.15
-            reason = "intent_probe:wisdom_bonus_table"
-        # 4. Exact target spell-level heading (e.g. `First Level Spells` / `1st Level` under Cleric)
-        elif target_ord_tokens and any(tok in t_low or tok in m_low[:160] for tok in target_ord_tokens):
-            if "spell" in t_low or "spell" in m_low[:200] or cls_low in t_low:
-                sc = 1.22
-                reason = "intent_probe:target_level_spells"
-
-        if sc <= 0.0:
-            continue
-        if bk == "ph":
-            sc += 0.15
-
-        try:
-            cit = json.loads(r["citation_json"] or "{}")
-            pr_pages = json.loads(r["pages_json"] or "[]")
-            sd = json.loads(r["structured_data_json"]) if r["structured_data_json"] else None
-        except Exception:
-            cit, pr_pages, sd = {}, [], None
-        pdf_pages: list[int] = []
-        if isinstance(cit.get("pdf_pages"), list):
-            pdf_pages.extend(int(p) for p in cit["pdf_pages"] if isinstance(p, int) and p > 0)
-        if isinstance(cit.get("pdf_page"), int) and cit["pdf_page"] > 0:
-            pdf_pages.append(int(cit["pdf_page"]))
-        if not pdf_pages:
-            pdf_pages = [int(p) for p in pr_pages if isinstance(p, int) and p > 0]
-        pdf_pages = sorted(set(pdf_pages))
-        if not pdf_pages:
-            continue
-
-        out.append({
-            "id": r["id"],
-            "book_id": bk,
-            "node_type": r["node_type"],
-            "title": title,
-            "score": round(sc, 4),
-            "printed_pages": pr_pages,
-            "pdf_pages": pdf_pages,
-            "structured_data": sd,
-            "content_markdown": md[:2600],
-            "probe_reason": reason,
-        })
-
-    out.sort(key=lambda x: (-x["score"], x["book_id"], x["pdf_pages"][0]))
-    return out[:8]
+    return [{"role": mode, "query": rewritten_q, "weight": 1.0}]
 
 
 def _sift_score_adjustment(
@@ -715,20 +651,7 @@ def gather_page_candidates(
         for p in (bmh.get("pdf_pages") or [])[:6]:
             _add_page(bmh["book_id"], p, float(bmh["score"]) * wt, f"bookmap:{src}", bmh.get("title") or "", src)
 
-    # 0B. Deterministic <2ms Class-Spell Table & Level Probe (when user asks about a specific class's spells!)
     seen_probe_ids: set[str] = set()
-    if intent_info and intent_info.get("effective_class") and "spell" in (intent_info.get("normalized_query") or "").lower():
-        probe_nodes = _probe_class_spell_nodes(
-            kb,
-            intent_info["effective_class"],
-            intent_info.get("target_spell_levels") or [],
-            book_ids=target_books or None,
-        )
-        for pn in probe_nodes:
-            seen_probe_ids.add(pn["id"])
-            focused_blocks.append(pn)
-            for p in pn["pdf_pages"][:2]:
-                _add_page(pn["book_id"], p, pn["score"], pn["probe_reason"], pn["title"], pn["node_type"])
 
     if hasattr(kb, "hierarchical_drill_down"):
         # Primary top-down pyramid traversal (`Book -> Chapter -> Section -> Page -> Block`)
@@ -1208,6 +1131,7 @@ def run_rules_chat_turn(
     narrative_text: str = "",
     character_text: str = "",
     history_summary: str = "",
+    prior_heat: Optional[dict[str, float]] = None,
 ) -> dict[str, Any]:
     """
     Executes one smart grounded multi-shot chat turn under the strict 10-page context budget:
@@ -1277,6 +1201,9 @@ def run_rules_chat_turn(
     }
     total_cand_pages = 0
     strategy_used = "direct_pages"
+    next_heat: dict[str, float] = {}
+    graph_5w1h_stats: dict[str, Any] = {}
+    sub_queries_used: list[dict[str, Any]] = []
 
     # 3. Route Retrieval Based on Intent Mode
     if intent_mode == "character_sheet_only" and not intent_info["needs_books"]:
@@ -1296,159 +1223,225 @@ def run_rules_chat_turn(
                 "into the 'Character Profile (1p budget)' slot on the right."
             )
     else:
-        retrieved = gather_page_candidates(
+        sub_queries_used = _build_role_sub_queries(intent_info, rewritten_q)
+        book_map_hits = lookup_book_map_fast_path(
             rewritten_q,
-            kb,
             workspace_dir,
             book_ids=book_ids,
-            themes=intent_info.get("themes") or None,
-            categories=intent_info.get("categories") or None,
             intent_mode=intent_mode,
-            compared_entities=intent_info.get("compared_entities") or None,
-            intent_info=intent_info,
-            max_candidates=14,
-            expand_seams=True,
+            max_hits=8,
         )
-        cand_pages = retrieved["pages"]
-        total_cand_pages = retrieved["total_candidate_pages"]
-        pyramid_trace = retrieved["pyramid"]
 
-        # Decide Direct vs. Map-Reduce intelligently:
-        # If an authoritative compact spell-list/probe table already surfaced at the top, Direct 5p is faster & cleaner!
-        has_compact_probe_hit = any(
-            any(r.startswith("intent_probe:spell_list") for r in (p.get("reasons") or []))
-            for p in cand_pages[:3]
-        )
-        is_broad_intent = intent_mode in ("general_overview", "character_available") or (
-            intent_mode == "compare_contrast" and not intent_info.get("compared_entities")
-        )
-        if mode == "map_reduce":
-            use_map_reduce = len(cand_pages) > max_pages
-        elif mode == "direct":
-            use_map_reduce = False
-        else:
-            use_map_reduce = is_broad_intent and (len(cand_pages) > max_pages) and not has_compact_probe_hit
+        # ADR-013: Multi-Query Heat-Based Spreading Activation when real RulesKnowledgeBase is present!
+        use_heat_engine = hasattr(kb, "hierarchical_drill_down") and hasattr(kb, "_connect") and mode != "map_reduce"
+        heat_packed_blocks: list[dict[str, Any]] = []
+        heat_md = ""
+        if use_heat_engine:
+            who_tgts = [intent_info["effective_class"]] if intent_info.get("effective_class") else []
+            heat_res = retrieve_hot_chunks(
+                sub_queries=sub_queries_used,
+                kb=kb,
+                book_map_hits=book_map_hits,
+                book_ids=book_ids,
+                who_targets=who_tgts,
+                who_exclusions=intent_info.get("excluded_classes") or [],
+                level_targets=intent_info.get("target_spell_levels") or [],
+                prefer_tables=bool(intent_info.get("wants_list")),
+                prior_heat=prior_heat,
+                max_hot_blocks=18,
+            )
+            hot_blocks = heat_res["hot_blocks"]
+            next_heat = heat_res["next_heat"]
+            graph_5w1h_stats = heat_res["graph_5w1h_stats"]
+            if hot_blocks:
+                heat_md, heat_packed_blocks = pack_hot_block_spans(
+                    hot_blocks,
+                    max_chars=max(2400, rules_char_budget - 1400),
+                    min_heat_ratio=0.36,
+                )
+                pyramid_trace = {
+                    "used_pyramid": bool(heat_res["pyramid"].get("used_pyramid")),
+                    "book_map_hits": book_map_hits,
+                    "books": heat_res["pyramid"].get("books") or [],
+                    "chapters": heat_res["pyramid"].get("chapters") or [],
+                    "sections": heat_res["pyramid"].get("sections") or [],
+                    "focused_blocks": hot_blocks[:8],
+                }
 
-        if not cand_pages:
-            rules_block = (
-                "=== RULEBOOK CONTEXT (0 MATCHING PAGES) ===\n"
-                f"No pages matched '{rewritten_q}' in indexed books ({', '.join(indexed_books) or 'none'})."
-            )
-            strategy_used = "no_hits"
-        elif use_map_reduce:
-            strategy_used = "map_reduce"
-            scan_pages = cand_pages[:12]
-            used_pages = scan_pages
-            batch_size = 3
-            mapped_chunks: list[str] = []
-            map_goal = (
-                "Extract EVERY candidate option/spell/rule with its concise key effect, range/duration, and `[BOOK p. N]` citation so we can compare them."
-                if intent_mode == "compare_contrast"
-                else "Extract ONLY the facts, spell names, table entries, rules, or numbers from the pages below that help answer the question. Keep it concise (<= 180 words) and cite `[BOOK p. N]` on every bullet."
-            )
-            for b_idx in range(0, len(scan_pages), batch_size):
-                batch = scan_pages[b_idx : b_idx + batch_size]
-                batch_labels = [f"{p['book_id'].upper()} p.{p['printed_page']}" for p in batch]
-                batch_md = "\n\n".join(
-                    f"--- [{p['book_id'].upper()} p. {p['printed_page']} (pdf p-{p['pdf_page']})] ---\n"
-                    f"{_trim_to_budget(p['markdown'], PAGE_CHARS)}"
-                    for p in batch
-                )
-                map_prompt = (
-                    f"Question: {rewritten_q}\n"
-                    f"{map_goal} If nothing in these pages is relevant, reply `NONE`.\n\n"
-                    f"{batch_md}"
-                )
-                m_t0 = time.time()
-                m_out = llm_client.chat(
-                    model,
-                    map_prompt,
-                    temperature=0.0,
-                    num_ctx=8192,
-                    num_predict=360,
-                    think=False,
-                ).strip()
-                m_dt = round(time.time() - m_t0, 2)
-                relevant = bool(m_out) and m_out.upper() != "NONE"
-                map_reduce_trace.append({
-                    "batch": (b_idx // batch_size) + 1,
-                    "pages": batch_labels,
-                    "elapsed_s": m_dt,
-                    "relevant": relevant,
-                    "extract": m_out[:500],
+        if heat_md and heat_packed_blocks:
+            strategy_used = "heat_chunks"
+            # Build clean page source badges from the packed hot blocks for inline `[BOOK p. N]` preview chips!
+            seen_sp: set[tuple[str, int]] = set()
+            for hb in heat_packed_blocks:
+                bk = hb["book_id"]
+                pdf_p = (hb.get("pdf_pages") or [0])[0]
+                pr_p = (hb.get("printed_pages") or [pdf_p])[0]
+                if pdf_p <= 0 or (bk, pdf_p) in seen_sp:
+                    continue
+                seen_sp.add((bk, pdf_p))
+                used_pages.append({
+                    "book_id": bk,
+                    "pdf_page": pdf_p,
+                    "printed_page": pr_p,
+                    "score": hb["heat"],
+                    "reasons": hb.get("signals") or [],
+                    "titles": [hb.get("title") or ""],
+                    "chars": len(hb.get("content_markdown") or ""),
+                    "reader_url": _resolve_reader_url(workspace_dir, bk, pr_p) or f"/reader?book={bk}",
+                    "studio_url": f"/?book={bk}&page={pdf_p}",
+                    "snippet": (hb.get("content_markdown") or "")[:240].replace("\n", " "),
                 })
-                if relevant:
-                    mapped_chunks.append(f"[Batch {(b_idx // batch_size) + 1}: {', '.join(batch_labels)}]\n{m_out}")
-
-            pyr_hdr = _format_pyramid_brief_header(pyramid_trace, max_chars=2000)
-            combined_maps = "\n\n".join(mapped_chunks) if mapped_chunks else "No relevant entries found across scanned pages."
-            body_parts = ([pyr_hdr] if pyr_hdr else []) + [combined_maps]
+            total_cand_pages = len(used_pages)
+            pyr_hdr = _format_pyramid_brief_header(pyramid_trace, max_chars=1200) if intent_mode in ("general_overview", "character_available") else ""
+            body_chunks = ([pyr_hdr] if pyr_hdr else []) + [heat_md]
             rules_block = (
-                f"=== MAP-REDUCE RULEBOOK EXTRACTS ({len(scan_pages)} pages scanned in {len(map_reduce_trace)} batches) ===\n"
-                f"{_trim_to_budget(chr(10).join(body_parts), rules_char_budget)}"
+                f"=== HEAT-BASED RULEBOOK CONTEXT ({len(heat_packed_blocks)} hot blocks across {len(used_pages)} pages; cold columns omitted) ===\n"
+                + "\n\n".join(body_chunks)
             )
         else:
-            strategy_used = "direct_pages"
-            selected = cand_pages[:max_pages]
-            selected_ordered = sorted(selected, key=lambda p: (p["book_id"], p["pdf_page"]))
-            used_pages = selected_ordered
-
-            parts: list[str] = []
-            used_chars = 0
-
-            # Prepend Focused Blocks whenever strong intent-probed/drilldown blocks exist, plus Pyramid Orientation on broad queries!
-            if intent_mode in ("general_overview", "character_available"):
-                fb_sec = _format_focused_blocks_section(
-                    pyramid_trace,
-                    max_chars=min(4200, rules_char_budget // 3),
-                    max_blocks=4,
-                )
-                if fb_sec:
-                    parts.append(fb_sec)
-                    used_chars += len(fb_sec)
-                pyr_hdr = _format_pyramid_brief_header(pyramid_trace, max_chars=min(1600, rules_char_budget // 6))
-                if pyr_hdr and used_chars + len(pyr_hdr) < rules_char_budget // 2:
-                    parts.append(pyr_hdr)
-                    used_chars += len(pyr_hdr)
-            elif intent_mode in ("specific_drilldown", "compare_contrast"):
-                fb_sec = _format_focused_blocks_section(
-                    pyramid_trace,
-                    max_chars=min(4400, rules_char_budget // 3),
-                    max_blocks=6 if intent_mode == "compare_contrast" else 4,
-                )
-                if fb_sec:
-                    parts.append(fb_sec)
-                    used_chars += len(fb_sec)
-
-            # Hydrate full canonical pages inside the remaining 5-page Rules budget.
-            # Priority-weighted allocation: top-ranked pages get full intact Markdown (up to 7200c)
-            # so Column 2 tables on dense 2-col pages are NEVER sliced off!
-            top_ranked_keys = {(p["book_id"], p["pdf_page"]) for p in selected[:2]}
-            rem_pages_budget = max(1200, rules_char_budget - used_chars)
-            base_per_page_cap = max(2400, rem_pages_budget // max(1, len(selected_ordered)))
-            for p in selected_ordered:
-                rem = max(0, rules_char_budget - used_chars)
-                if rem < 400:
-                    break
-                is_top = (p["book_id"], p["pdf_page"]) in top_ranked_keys
-                cap_here = min(7200, rem) if is_top else min(base_per_page_cap + 600, rem)
-                body = _trim_to_budget(p["markdown"], cap_here)
-                hdr = f"--- [{p['book_id'].upper()} p. {p['printed_page']} (pdf p-{p['pdf_page']})] ---"
-                block = f"{hdr}\n{body}"
-                parts.append(block)
-                used_chars += len(block)
-
-            if retrieved["graph_notes"] and (rules_char_budget - used_chars) > 600:
-                gn_lines = [
-                    f"- [{g['book_id'].upper()} | {g['relation']}] **{g['title']}**: {g['snippet']}"
-                    for g in retrieved["graph_notes"][:3]
-                ]
-                parts.append("--- [LINKED GRAPH CONTEXT] ---\n" + "\n".join(gn_lines))
-
-            rules_block = (
-                f"=== RULEBOOK CONTEXT ({len(used_pages)} full pages, sorted in reading order) ===\n"
-                + "\n\n".join(parts)
+            retrieved = gather_page_candidates(
+                rewritten_q,
+                kb,
+                workspace_dir,
+                book_ids=book_ids,
+                themes=intent_info.get("themes") or None,
+                categories=intent_info.get("categories") or None,
+                intent_mode=intent_mode,
+                compared_entities=intent_info.get("compared_entities") or None,
+                intent_info=intent_info,
+                max_candidates=14,
+                expand_seams=True,
             )
+            cand_pages = retrieved["pages"]
+            total_cand_pages = retrieved["total_candidate_pages"]
+            pyramid_trace = retrieved["pyramid"]
+
+            is_broad_intent = intent_mode in ("general_overview", "character_available") or (
+                intent_mode == "compare_contrast" and not intent_info.get("compared_entities")
+            )
+            if mode == "map_reduce":
+                use_map_reduce = len(cand_pages) > max_pages
+            elif mode == "direct":
+                use_map_reduce = False
+            else:
+                use_map_reduce = is_broad_intent and (len(cand_pages) > max_pages)
+
+            if not cand_pages:
+                rules_block = (
+                    "=== RULEBOOK CONTEXT (0 MATCHING PAGES) ===\n"
+                    f"No pages matched '{rewritten_q}' in indexed books ({', '.join(indexed_books) or 'none'})."
+                )
+                strategy_used = "no_hits"
+            elif use_map_reduce:
+                strategy_used = "map_reduce"
+                scan_pages = cand_pages[:12]
+                used_pages = scan_pages
+                batch_size = 3
+                mapped_chunks: list[str] = []
+                map_goal = (
+                    "Extract EVERY candidate option/spell/rule with its concise key effect, range/duration, and `[BOOK p. N]` citation so we can compare them."
+                    if intent_mode == "compare_contrast"
+                    else "Extract ONLY the facts, spell names, table entries, rules, or numbers from the pages below that help answer the question. Keep it concise (<= 180 words) and cite `[BOOK p. N]` on every bullet."
+                )
+                for b_idx in range(0, len(scan_pages), batch_size):
+                    batch = scan_pages[b_idx : b_idx + batch_size]
+                    batch_labels = [f"{p['book_id'].upper()} p.{p['printed_page']}" for p in batch]
+                    batch_md = "\n\n".join(
+                        f"--- [{p['book_id'].upper()} p. {p['printed_page']} (pdf p-{p['pdf_page']})] ---\n"
+                        f"{_trim_to_budget(p['markdown'], PAGE_CHARS)}"
+                        for p in batch
+                    )
+                    map_prompt = (
+                        f"Question: {rewritten_q}\n"
+                        f"{map_goal} If nothing in these pages is relevant, reply `NONE`.\n\n"
+                        f"{batch_md}"
+                    )
+                    m_t0 = time.time()
+                    m_out = llm_client.chat(
+                        model,
+                        map_prompt,
+                        temperature=0.0,
+                        num_ctx=8192,
+                        num_predict=360,
+                        think=False,
+                    ).strip()
+                    m_dt = round(time.time() - m_t0, 2)
+                    relevant = bool(m_out) and m_out.upper() != "NONE"
+                    map_reduce_trace.append({
+                        "batch": (b_idx // batch_size) + 1,
+                        "pages": batch_labels,
+                        "elapsed_s": m_dt,
+                        "relevant": relevant,
+                        "extract": m_out[:500],
+                    })
+                    if relevant:
+                        mapped_chunks.append(f"[Batch {(b_idx // batch_size) + 1}: {', '.join(batch_labels)}]\n{m_out}")
+
+                pyr_hdr = _format_pyramid_brief_header(pyramid_trace, max_chars=2000)
+                combined_maps = "\n\n".join(mapped_chunks) if mapped_chunks else "No relevant entries found across scanned pages."
+                body_parts = ([pyr_hdr] if pyr_hdr else []) + [combined_maps]
+                rules_block = (
+                    f"=== MAP-REDUCE RULEBOOK EXTRACTS ({len(scan_pages)} pages scanned in {len(map_reduce_trace)} batches) ===\n"
+                    f"{_trim_to_budget(chr(10).join(body_parts), rules_char_budget)}"
+                )
+            else:
+                strategy_used = "direct_pages"
+                selected = cand_pages[:max_pages]
+                selected_ordered = sorted(selected, key=lambda p: (p["book_id"], p["pdf_page"]))
+                used_pages = selected_ordered
+
+                parts: list[str] = []
+                used_chars = 0
+
+                if intent_mode in ("general_overview", "character_available"):
+                    fb_sec = _format_focused_blocks_section(
+                        pyramid_trace,
+                        max_chars=min(4200, rules_char_budget // 3),
+                        max_blocks=4,
+                    )
+                    if fb_sec:
+                        parts.append(fb_sec)
+                        used_chars += len(fb_sec)
+                    pyr_hdr = _format_pyramid_brief_header(pyramid_trace, max_chars=min(1600, rules_char_budget // 6))
+                    if pyr_hdr and used_chars + len(pyr_hdr) < rules_char_budget // 2:
+                        parts.append(pyr_hdr)
+                        used_chars += len(pyr_hdr)
+                elif intent_mode in ("specific_drilldown", "compare_contrast"):
+                    fb_sec = _format_focused_blocks_section(
+                        pyramid_trace,
+                        max_chars=min(4400, rules_char_budget // 3),
+                        max_blocks=6 if intent_mode == "compare_contrast" else 4,
+                    )
+                    if fb_sec:
+                        parts.append(fb_sec)
+                        used_chars += len(fb_sec)
+
+                top_ranked_keys = {(p["book_id"], p["pdf_page"]) for p in selected[:2]}
+                rem_pages_budget = max(1200, rules_char_budget - used_chars)
+                base_per_page_cap = max(2400, rem_pages_budget // max(1, len(selected_ordered)))
+                for p in selected_ordered:
+                    rem = max(0, rules_char_budget - used_chars)
+                    if rem < 400:
+                        break
+                    is_top = (p["book_id"], p["pdf_page"]) in top_ranked_keys
+                    cap_here = min(7200, rem) if is_top else min(base_per_page_cap + 600, rem)
+                    body = _trim_to_budget(p["markdown"], cap_here)
+                    hdr = f"--- [{p['book_id'].upper()} p. {p['printed_page']} (pdf p-{p['pdf_page']})] ---"
+                    block = f"{hdr}\n{body}"
+                    parts.append(block)
+                    used_chars += len(block)
+
+                if retrieved["graph_notes"] and (rules_char_budget - used_chars) > 600:
+                    gn_lines = [
+                        f"- [{g['book_id'].upper()} | {g['relation']}] **{g['title']}**: {g['snippet']}"
+                        for g in retrieved["graph_notes"][:3]
+                    ]
+                    parts.append("--- [LINKED GRAPH CONTEXT] ---\n" + "\n".join(gn_lines))
+
+                rules_block = (
+                    f"=== RULEBOOK CONTEXT ({len(used_pages)} full pages, sorted in reading order) ===\n"
+                    + "\n\n".join(parts)
+                )
 
     slot_usage["rules"] = {
         "chars": len(rules_block),
@@ -1539,6 +1532,9 @@ def run_rules_chat_turn(
         "intent": legacy_intent,
         "intent_analysis": intent_info,
         "pyramid_trace": pyramid_trace_out,
+        "next_heat": next_heat,
+        "graph_5w1h_stats": graph_5w1h_stats,
+        "sub_queries": sub_queries_used,
         "rewritten_query": rewritten_q,
         "sources": sources_out,
         "map_reduce_trace": map_reduce_trace,

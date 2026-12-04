@@ -272,7 +272,7 @@ class TestChatIntentAndPyramid(unittest.TestCase):
             self.assertIn("COMPARE, CONTRAST & TACTICAL RECOMMENDATION", sent_prompt)
             self.assertIn("Cure Serious Wounds", sent_prompt)
             self.assertIn("Neutralize Poison", sent_prompt)
-            self.assertIn("TOP-DOWN FOCUSED BLOCKS", sent_prompt)
+            self.assertIn("HEAT-BASED RULEBOOK CONTEXT", sent_prompt)
 
 
 class TestRulesChat(unittest.TestCase):

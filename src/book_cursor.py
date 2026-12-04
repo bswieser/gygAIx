@@ -3111,6 +3111,11 @@ class BookCursor:
                         }
                     )
 
+        # Content-agnostic post-OCR structural normalization (Key:Value property lists,
+        # misclassified hanging-indent lists, space-aligned tables, detached table headers).
+        from src.block_normalizer import normalize_decoded_page_blocks
+        normalize_decoded_page_blocks(decoded_blocks)
+
         page_doc = {
             "page_id": page_id,
             "pdf_page": pdf_page,

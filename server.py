@@ -2622,6 +2622,7 @@ class RulesChatRequest(BaseModel):
     narrative_text: str = ""
     character_text: str = ""
     history_summary: str = ""
+    prior_heat: Optional[dict[str, float]] = None
     model: str = "gemma4:latest"
     ollama_url: str = DEFAULT_VLM_URL
     embed_url: str = DEFAULT_EMBED_URL
@@ -2697,6 +2698,7 @@ def api_rules_chat(req: RulesChatRequest):
             narrative_text=req.narrative_text,
             character_text=req.character_text,
             history_summary=req.history_summary,
+            prior_heat=req.prior_heat,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

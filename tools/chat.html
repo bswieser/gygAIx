@@ -360,6 +360,7 @@ const state = {
   selectedBooks: new Set(), // empty = all indexed books
   messages: [],             // [{role, content, meta?}]
   lastSources: [],
+  priorHeat: {},            // Decaying multi-turn thermal node heat map
   busy: false,
 };
 
@@ -569,6 +570,8 @@ function renderChatFeed() {
         strat = `<span class="meta-tag mr">Map-Reduce (${(m.meta.map_reduce_trace || []).length} batches, ${m.meta.stats?.pages_sent || 0}p)</span>`;
       } else if (m.meta.strategy_used === "character_profile") {
         strat = `<span class="meta-tag char-fast">Character Profile Fast Path</span>`;
+      } else if (m.meta.strategy_used === "heat_chunks") {
+        strat = `<span class="meta-tag direct">Heat Chunks (${(m.meta.pyramid_trace?.focused_blocks || []).length} hot blocks, ${m.meta.stats?.pages_sent || 0}p)</span>`;
       } else {
         const pyrLbl = m.meta.pyramid_trace?.used_pyramid ? "Pyramid -> " : "";
         strat = `<span class="meta-tag direct">${pyrLbl}Direct (${m.meta.stats?.pages_sent || 0} full pages)</span>`;
@@ -742,6 +745,7 @@ function useStarter(txt) {
 function resetChat() {
   state.messages = [];
   state.lastSources = [];
+  state.priorHeat = {};
   document.getElementById("slotHistorySummary").value = "";
   document.getElementById("srcCount").textContent = "0";
   document.getElementById("sourcesList").innerHTML = `<p style="color:var(--muted);">Chat cleared. Send a question to populate sources.</p>`;
@@ -785,6 +789,7 @@ async function sendMessage() {
       narrative_text: document.getElementById("slotNarrative").value || "",
       character_text: document.getElementById("slotCharacter").value || "",
       history_summary: document.getElementById("slotHistorySummary").value || "",
+      prior_heat: state.priorHeat || {},
     };
     const r = await fetch("/api/chat", {
       method: "POST",
@@ -796,6 +801,9 @@ async function sendMessage() {
 
     if (typeof data.history_summary === "string") {
       document.getElementById("slotHistorySummary").value = data.history_summary;
+    }
+    if (data.next_heat && typeof data.next_heat === "object") {
+      state.priorHeat = data.next_heat;
     }
     state.lastSources = data.sources || [];
     state.messages.push({

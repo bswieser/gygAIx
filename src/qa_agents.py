@@ -488,6 +488,14 @@ def heal_page_autonomous(
     doc_changed = False
     cur_audit = audit_before
 
+    # Pass 0: Content-agnostic block structural normalizer (Key:Value property_list,
+    # hanging-indent list demotion, space-aligned tables, detached table-header merge).
+    from src.block_normalizer import normalize_decoded_page_blocks
+    norm_fixes = normalize_decoded_page_blocks(page_doc.get("blocks") or [])
+    if norm_fixes:
+        doc_changed = True
+        actions_taken.append(f"normalized {norm_fixes} structural block(s) (property_list/list/table)")
+
     # Apply human-approved `auto_apply` IFTTT rules first!
     for ih in ifttt_auto_hits:
         op = ih.get("op")
