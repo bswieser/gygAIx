@@ -81,6 +81,46 @@ class TestContentAgnosticBlockNormalizer(unittest.TestCase):
         self.assertIn("| 1 | Alpha | Beta | Gamma |", blocks[1]["content"])
         self.assertNotIn("Tier 1", blocks[0]["content"])
 
+    def test_dash_kv_chart_stacked_stanza_and_single_col_enum_list(self):
+        # 1. Em-dash 2-col lookup chart with heading & sub-items -> property_list
+        b_dash = {
+            "id": "p-53:b24",
+            "role": "table",
+            "content": (
+                "BIOMES\n\n"
+                "Basalt Ridge    Crumble hazard\n"
+                "Ice Shelf — Cracks under heavy walkers:\n"
+                "  — Light — 1 in 6\n"
+                "  — Heavy — 1 in 2\n"
+                "Salt Flat — Zero traction"
+            ),
+        }
+        self.assertTrue(normalize_decoded_block(b_dash))
+        self.assertEqual(b_dash["role"], "property_list")
+        self.assertIn("**Basalt Ridge:** Crumble hazard", b_dash["content"])
+        self.assertIn("  - Light — 1 in 6", b_dash["content"])
+        self.assertIn("Ice Shelf", b_dash["structured_kv"])
+
+        # 2. Stacked 2-line stanza note -> property_list
+        b_stanza = {
+            "id": "p-102:b7",
+            "role": "table",
+            "content": "Thruster Output\n12 hexes — full burn\n\nSensor Sweep\nnormal or better",
+        }
+        self.assertTrue(normalize_decoded_block(b_stanza))
+        self.assertEqual(b_stanza["role"], "property_list")
+        self.assertEqual(b_stanza["structured_kv"]["Sensor Sweep"], "normal or better")
+
+        # 3. Pure single-column short enumeration -> list
+        b_enum = {
+            "id": "p-30:b5",
+            "role": "table",
+            "content": "ALPHA\nBRAVO\nCHARLIE\nDELTA\nECHO",
+        }
+        self.assertTrue(normalize_decoded_block(b_enum))
+        self.assertEqual(b_enum["role"], "list")
+        self.assertIn("- ALPHA", b_enum["content"])
+
 
 class TestFactoid5W1HAndHeatRetriever(unittest.TestCase):
     def test_extract_factoid_5w1h_edges_from_properties_and_breadcrumbs(self):

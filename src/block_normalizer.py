@@ -73,6 +73,127 @@ def _format_kv_markdown(pairs: list[tuple[str, str]]) -> str:
     return "\n".join(f"**{k}:** {v}" for k, v in pairs)
 
 
+_DASH_KV_ROW_RE = re.compile(r"^\s*([^\s—–|][^—–|]{1,38}?)\s+[—–]\s+(.+?)\s*$")
+_SPACE_KV_ROW_RE = re.compile(r"^\s*([^\s—–|][^—–|]{1,38}?)\s{3,}(.+?)\s*$")
+_DASH_SUB_RE = re.compile(r"^\s*[—–\-•]\s+(.+?)\s*$")
+
+
+def _try_convert_dash_kv_chart(text: str) -> tuple[str, dict[str, str]] | None:
+    """
+    Content-agnostic em-dash / en-dash 2-column lookup chart normalizer:
+      `TERRAIN`
+      `Cliffs — Crumble causing landslide`
+      `Marsh — Drains water off...`
+    Supports optional short header line and indented dash sub-items (`— Size S — 1 in 4`).
+    Returns `(formatted_markdown, structured_kv)` when >= 2 dash/aligned pairs are present.
+    """
+    lines = [ln.rstrip() for ln in (text or "").splitlines() if ln.strip()]
+    if len(lines) < 2 or any(ln.lstrip().startswith("|") for ln in lines):
+        return None
+
+    heading = ""
+    body = lines
+    if (
+        len(lines) >= 3
+        and len(lines[0].strip()) <= 36
+        and not _DASH_KV_ROW_RE.match(lines[0])
+        and not _SPACE_KV_ROW_RE.match(lines[0])
+        and not _DASH_SUB_RE.match(lines[0])
+    ):
+        heading = lines[0].strip(" *#:")
+        body = lines[1:]
+
+    entries: list[tuple[str, str, list[str]]] = []
+    explicit_dash_count = 0
+    matched = 0
+    for ln in body:
+        m_sub = _DASH_SUB_RE.match(ln)
+        if m_sub and entries:
+            entries[-1][2].append(m_sub.group(1).strip())
+            matched += 1
+            continue
+        m_d = _DASH_KV_ROW_RE.match(ln)
+        if m_d:
+            k, v = m_d.group(1).strip(" *:"), m_d.group(2).strip()
+            if len(k.split()) <= 5 and v:
+                entries.append((k, v, []))
+                explicit_dash_count += 1
+                matched += 1
+                continue
+        m_s = _SPACE_KV_ROW_RE.match(ln)
+        if m_s:
+            k, v = m_s.group(1).strip(" *:"), m_s.group(2).strip()
+            if len(k.split()) <= 5 and v:
+                entries.append((k, v, []))
+                matched += 1
+                continue
+
+    if len(entries) >= 2 and explicit_dash_count >= 2 and matched / float(max(1, len(body))) >= 0.75:
+        md_lines: list[str] = []
+        if heading:
+            md_lines.append(f"**{heading}**")
+        kv_dict: dict[str, str] = {}
+        for k, v, subs in entries:
+            md_lines.append(f"**{k}:** {v}")
+            for sub in subs:
+                md_lines.append(f"  - {sub}")
+            full_v = f"{v} ({'; '.join(subs)})" if subs else v
+            kv_dict[k] = full_v if k not in kv_dict else f"{kv_dict[k]}; {full_v}"
+        return "\n".join(md_lines), kv_dict
+    return None
+
+
+def _try_convert_stacked_stanza_kv(text: str) -> tuple[str, dict[str, str]] | None:
+    """
+    Content-agnostic stacked 2-line stanza normalizer for non-pipe `table` blocks:
+      `Label A`
+      `Value A`
+      ``
+      `Label B`
+      `Value B`
+    Requires >= 2 blank-line-separated 2-line stanzas where line 1 is a short label (<= 36 chars,
+    no terminal sentence punctuation) and line 2 is its concise value (<= 90 chars).
+    """
+    stanzas = [
+        [ln.strip() for ln in st.splitlines() if ln.strip()]
+        for st in re.split(r"\n\s*\n+", (text or "").strip())
+        if st.strip()
+    ]
+    if len(stanzas) < 2 or not all(len(st) == 2 for st in stanzas):
+        return None
+    pairs: list[tuple[str, str]] = []
+    for k_raw, v_raw in stanzas:
+        k = k_raw.strip(" *:")
+        v = v_raw.strip()
+        if not (2 <= len(k) <= 36) or len(k.split()) > 5 or k.endswith((".", "!", "?")):
+            return None
+        if not (2 <= len(v) <= 95):
+            return None
+        pairs.append((k, v))
+    kv_dict = {k: v for k, v in pairs}
+    return _format_kv_markdown(pairs), kv_dict
+
+
+def _try_convert_single_col_enum_list(text: str) -> str | None:
+    """
+    Demotes a non-pipe `table` that is actually a pure single-column enumeration of short
+    items (e.g. `>= 4` short lines, <= 40 chars each, zero multi-space columns, no sentence prose)
+    into a clean Markdown `- Item` list.
+    """
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if len(lines) < 4 or any("|" in ln for ln in lines):
+        return None
+    if any(re.search(r"\S\s{3,}\S", ln) for ln in lines):
+        return None
+    if max(len(ln) for ln in lines) > 42:
+        return None
+    if any(ln.endswith((".", "!", "?")) and len(ln.split()) > 4 for ln in lines):
+        return None
+    if sum(1 for ln in lines if len(ln.split()) <= 4) / float(len(lines)) < 0.80:
+        return None
+    return "\n".join(f"- {ln.lstrip('-*• ').strip()}" for ln in lines)
+
+
 def _try_convert_space_aligned_table(text: str) -> str | None:
     """
     Converts a pure space-aligned borderless table (e.g. `Item    Cost`) into a GFM pipe table
@@ -203,22 +324,50 @@ def normalize_decoded_block(blk: dict[str, Any]) -> bool:
             blk.pop("structured_table", None)
             return changed
 
-    # 2. Non-pipe `table` blocks -> either promote space-aligned table OR demote misclassified list/prose!
+    # 2. Non-pipe `table` blocks -> either promote space-aligned table OR demote misclassified chart/list/prose!
     if role == "table" and not any(ln.lstrip().startswith("|") for ln in content.splitlines()):
-        # 2a. Try converting genuine space-aligned borderless tables to GFM pipes
+        # 2a. Em-dash / en-dash 2-column lookup chart (`Term — Value`) -> `property_list`
+        dash_kv = _try_convert_dash_kv_chart(content)
+        if dash_kv:
+            new_md, kv_dict = dash_kv
+            blk["role"] = "property_list"
+            blk["content"] = new_md
+            blk["structured_kv"] = kv_dict
+            blk.pop("structured_table", None)
+            return True
+
+        # 2b. Try converting genuine space-aligned borderless tables to GFM pipes
         piped = _try_convert_space_aligned_table(content)
         if piped:
             blk["content"] = piped
             return True
 
-        # 2b. Check hanging-indent numbered/lettered/dash list mislabeled as table
+        # 2c. Stacked 2-line `Label\nValue` stanzas mislabeled as table -> `property_list`
+        stanza_kv = _try_convert_stacked_stanza_kv(content)
+        if stanza_kv:
+            new_md, kv_dict = stanza_kv
+            blk["role"] = "property_list"
+            blk["content"] = new_md
+            blk["structured_kv"] = kv_dict
+            blk.pop("structured_table", None)
+            return True
+
+        # 2d. Check hanging-indent numbered/lettered/dash list mislabeled as table
         lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
         if lines and _LIST_MARKER_RE.match(lines[0]):
             blk["role"] = "list"
             blk.pop("structured_table", None)
             return True
 
-        # 2c. Single-paragraph prose mislabeled as table (e.g., long sentences with zero tabular structure)
+        # 2e. Pure single-column short enumeration (`>= 4` short items) -> `list`
+        enum_md = _try_convert_single_col_enum_list(content)
+        if enum_md:
+            blk["role"] = "list"
+            blk["content"] = enum_md
+            blk.pop("structured_table", None)
+            return True
+
+        # 2f. Single-paragraph prose mislabeled as table (e.g., long sentences with zero tabular structure)
         if len(lines) <= 2 and max((len(ln) for ln in lines), default=0) >= 60:
             blk["role"] = "paragraph"
             blk.pop("structured_table", None)
