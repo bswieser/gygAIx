@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from src.book_cursor import get_effective_page_blocks
+from src.table_intent import classify_table_intent
 from src.map_grid_extractor import render_map_spec_svg
 
 BOOK_ROLES = (
@@ -780,20 +781,41 @@ def compose_book_package(
                             prev_tbl_item["printed_pages"].append(printed_p)
                         prev_tbl_item["block_ids"].append(bid)
                         citation_by_block[bid] = prev_tbl_item["uri"]
-                        # Update compendium & executable table rows
+                        # Update compendium & executable table rows + re-classify merged table intent!
                         parsed = _parse_table_rows_from_md(prev_tbl_item["text"])
+                        merged_ti = classify_table_intent(
+                            prev_tbl_item["exec_entry"]["title"],
+                            prev_tbl_item["text"],
+                            breadcrumb=[ch["title"]],
+                            headers=parsed["headers"],
+                            rows=parsed["rows"],
+                        )
                         prev_tbl_item["exec_entry"]["headers"] = parsed["headers"]
                         prev_tbl_item["exec_entry"]["rows"] = parsed["rows"]
                         prev_tbl_item["exec_entry"]["printed_pages"] = list(prev_tbl_item["printed_pages"])
+                        prev_tbl_item["exec_entry"]["table_intent"] = merged_ti
+                        prev_tbl_item["exec_entry"]["table_kind"] = merged_ti["table_kind"]
+                        prev_tbl_item["exec_entry"]["when_to_use"] = merged_ti["when_to_use"]
+                        if merged_ti.get("roll_spec"):
+                            prev_tbl_item["exec_entry"]["roll_dice"] = merged_ti["roll_spec"]
                         prev_tbl_item["compendium_entry"]["markdown"] = prev_tbl_item["text"]
                         prev_tbl_item["compendium_entry"]["printed_pages"] = list(prev_tbl_item["printed_pages"])
+                        prev_tbl_item["compendium_entry"]["table_intent"] = merged_ti
                         citation_by_uri[prev_tbl_item["uri"]]["printed_pages"] = list(prev_tbl_item["printed_pages"])
                     else:
                         tslug = unique_anchor(ttitle)
                         t_uri = f"gygaix://{book_id}/{ch_slug}/{tslug}"
                         heading_lookup.setdefault(ttitle.lower(), (ch_rel, tslug))
                         parsed = _parse_table_rows_from_md(content)
-                        dice_expr = _extract_dice_notation(content)
+                        t_intent = classify_table_intent(
+                            ttitle,
+                            content,
+                            breadcrumb=[ch["title"]],
+                            structured_table=blk.get("structured_table"),
+                            headers=parsed["headers"],
+                            rows=parsed["rows"],
+                        )
+                        dice_expr = t_intent.get("roll_spec") or _extract_dice_notation(content)
                         exec_entry = {
                             "uri": t_uri,
                             "id": bid,
@@ -803,6 +825,9 @@ def compose_book_package(
                             "manual_path": f"{ch_rel}#{tslug}",
                             "printed_pages": [printed_p],
                             "roll_dice": dice_expr,
+                            "table_kind": t_intent["table_kind"],
+                            "when_to_use": t_intent["when_to_use"],
+                            "table_intent": t_intent,
                             "headers": parsed["headers"],
                             "rows": parsed["rows"],
                             "structured_table": blk.get("structured_table"),

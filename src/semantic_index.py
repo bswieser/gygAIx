@@ -20,6 +20,7 @@ import networkx as nx
 import numpy as np
 
 from src.book_cursor import OllamaClient, extract_inline_subtopic, get_effective_page_blocks
+from src.table_intent import classify_table_intent
 
 METANYMS_PATH = Path(__file__).parent / "metanyms.json"
 EMBED_DIM = 768
@@ -292,10 +293,23 @@ def build_semantic_chunks(
                     md = f"{content}\n\n{desc}"
 
                 sdata = (
-                    blk.get("structured_table")
+                    dict(blk.get("structured_table") or {})
                     if role == "table"
                     else (blk.get("structured_visual") or {"asset_path": blk.get("asset_path"), "visual_type": role})
                 )
+                if role == "table":
+                    t_intent = classify_table_intent(
+                        title,
+                        md,
+                        breadcrumb=list(blk.get("breadcrumb", [])),
+                        structured_table=sdata if isinstance(sdata, dict) else None,
+                    )
+                    sdata["table_intent"] = t_intent
+                    intent_str = t_intent["when_to_use"]
+                    if t_intent.get("roll_spec") and t_intent["roll_spec"] not in mets:
+                        mets = list(mets) + [t_intent["roll_spec"], t_intent["table_kind"]]
+                else:
+                    intent_str = _infer_intent(role, title, blk.get("breadcrumb", []), md)
                 nodes.append(
                     {
                         "id": nid,
@@ -308,7 +322,7 @@ def build_semantic_chunks(
                         "categories": cats,
                         "themes": themes,
                         "metanyms": mets,
-                        "intent": _infer_intent(role, title, blk.get("breadcrumb", []), md),
+                        "intent": intent_str,
                         "content_markdown": md,
                         "structured_data": sdata,
                         "citation": blk.get("citation", {"book_id": book_id, "printed_page": printed_p, "pdf_page": pdf_p}),
@@ -1074,6 +1088,332 @@ class RulesKnowledgeBase:
                     }
                 )
             return results
+
+    def hierarchical_drill_down(
+        self,
+        query: str,
+        *,
+        book_ids: Optional[list[str]] = None,
+        themes: Optional[list[str]] = None,
+        categories: Optional[list[str]] = None,
+        top_books: int = 3,
+        top_chapters: int = 4,
+        top_sections: int = 6,
+        top_blocks: int = 12,
+    ) -> dict[str, Any]:
+        """
+        True Top-Down Pyramid Drill-Down (`Book -> Chapter -> Section -> Page -> Block`)
+        reusing a single 768-d query embedding + FTS5 BM25 + Theme/Metanym sifting (<40ms).
+
+        Handles mixed corpora seamlessly:
+          - Books WITH Level 1/2/3 summaries walk `book_summary -> chapter_summary -> section_summary -> leaf blocks`
+            via `SUMMARIZES` edges (blending hierarchical lineage with direct cosine/BM25 relevance).
+          - Books WITHOUT summaries yet contribute directly via Level 0 leaf blocks so partial ingests work immediately.
+        """
+        expanded_terms = _extract_metanyms(query, self.metanyms_cfg)
+        q_enriched = f"{query} {' '.join(expanded_terms)}".strip()
+        q_vec, _ = self.embedder.embed_query(q_enriched)
+
+        allowed_books = {b.strip().lower() for b in (book_ids or []) if b and b.strip()} or None
+        theme_set = {t.strip().lower() for t in (themes or []) if t and t.strip()} or None
+        cat_set = {c.strip().lower() for c in (categories or []) if c and c.strip()} or None
+
+        with self._connect() as conn:
+            vc = self._get_vector_cache(conn)
+            total_n = len(vc["ids"])
+            if total_n == 0:
+                return {
+                    "used_pyramid": False,
+                    "books": [],
+                    "chapters": [],
+                    "sections": [],
+                    "blocks": [],
+                    "related_notes": [],
+                    "printed_to_pdf": {},
+                }
+
+            # 1. Single-pass 768-d cosine across all allowed nodes
+            cand_indices = [
+                idx
+                for idx in range(total_n)
+                if (not allowed_books or (vc["book_ids"][idx] or "").lower() in allowed_books)
+            ]
+            if not cand_indices:
+                return {
+                    "used_pyramid": False,
+                    "books": [],
+                    "chapters": [],
+                    "sections": [],
+                    "blocks": [],
+                    "related_notes": [],
+                    "printed_to_pdf": {},
+                }
+
+            idx_arr = np.asarray(cand_indices, dtype=np.int32)
+            sims = vc["mat"][idx_arr] @ q_vec
+            sim_by_id = {vc["ids"][cand_indices[i]]: float(sims[i]) for i in range(len(cand_indices))}
+
+            # 2. Single-pass FTS5 BM25
+            fts_tokens = [t for t in re.findall(r"[a-zA-Z0-9]+", q_enriched) if len(t) >= 2][:16]
+            fts_rank_by_id: dict[str, int] = {}
+            if fts_tokens:
+                fts_q = " OR ".join(fts_tokens)
+                try:
+                    fts_rows = conn.execute(
+                        "SELECT id, bm25(nodes_fts) AS score FROM nodes_fts WHERE nodes_fts MATCH ? ORDER BY score LIMIT 120",
+                        (fts_q,),
+                    ).fetchall()
+                    fts_rank_by_id = {r["id"]: rank + 1 for rank, r in enumerate(fts_rows)}
+                except sqlite3.OperationalError:
+                    pass
+
+            # Helper: composite relevance score for any node_id (cosine + FTS + theme/category boost)
+            def _node_score(nid: str, extra_boost: float = 0.0) -> float:
+                sc = max(0.0, sim_by_id.get(nid, 0.0))
+                if nid in fts_rank_by_id:
+                    sc += 0.35 / (1.0 + 0.12 * fts_rank_by_id[nid])
+                vidx = vc["id_to_idx"].get(nid)
+                if vidx is not None:
+                    if theme_set and (vc["themes"][vidx] & theme_set):
+                        sc += 0.14
+                    if cat_set and (vc["categories"][vidx] & cat_set):
+                        sc += 0.10
+                return sc + extra_boost
+
+            # 3. Load SUMMARIZES hierarchy edges once
+            sum_children: dict[str, list[str]] = {}
+            sum_parents: dict[str, list[str]] = {}
+            for er in conn.execute("SELECT source, target FROM edges WHERE rel_type = 'SUMMARIZES'").fetchall():
+                src, tgt = er["source"], er["target"]
+                if src in sim_by_id and tgt in sim_by_id:
+                    sum_children.setdefault(src, []).append(tgt)
+                    sum_parents.setdefault(tgt, []).append(src)
+
+            # Partition candidates by tier
+            l3_books = [vc["ids"][i] for i in cand_indices if vc["node_types"][i] == "book_summary"]
+            l2_chapters = [vc["ids"][i] for i in cand_indices if vc["node_types"][i] == "chapter_summary"]
+            l1_sections = [vc["ids"][i] for i in cand_indices if vc["node_types"][i] == "section_summary"]
+            l0_leaves = [vc["ids"][i] for i in cand_indices if vc["node_types"][i] not in self.SUMMARY_NODE_TYPES]
+
+            used_pyramid = bool(l3_books or l2_chapters or l1_sections)
+
+            # Tier 3: Rank Book Briefs
+            book_scored = sorted((( _node_score(nid), nid) for nid in l3_books), reverse=True)[:top_books]
+            selected_book_ids = [nid for _, nid in book_scored]
+            book_score_map = {nid: sc for sc, nid in book_scored}
+
+            # Tier 2: Walk SUMMARIZES from top books + blend direct chapter hits
+            ch_pool: set[str] = set()
+            for bid_node in selected_book_ids:
+                for cid in sum_children.get(bid_node, []):
+                    if cid in sim_by_id:
+                        ch_pool.add(cid)
+            # Also include top direct chapter matches so specific chapters in lower-ranked books aren't missed
+            direct_ch = sorted(((_node_score(nid), nid) for nid in l2_chapters), reverse=True)[: top_chapters + 2]
+            for _, cid in direct_ch:
+                ch_pool.add(cid)
+
+            ch_scored_list: list[tuple[float, str]] = []
+            for cid in ch_pool:
+                parent_bonus = max((book_score_map.get(p, 0.0) * 0.22 for p in sum_parents.get(cid, [])), default=0.0)
+                ch_scored_list.append((_node_score(cid, parent_bonus), cid))
+            ch_scored_list.sort(reverse=True)
+            ch_scored = ch_scored_list[:top_chapters]
+            selected_ch_ids = [nid for _, nid in ch_scored]
+            ch_score_map = {nid: sc for sc, nid in ch_scored}
+
+            # Tier 1: Walk SUMMARIZES from top chapters + blend direct section hits
+            sec_pool: set[str] = set()
+            for cid in selected_ch_ids:
+                for sid in sum_children.get(cid, []):
+                    if sid in sim_by_id:
+                        sec_pool.add(sid)
+            direct_sec = sorted(((_node_score(nid), nid) for nid in l1_sections), reverse=True)[: top_sections + 2]
+            for _, sid in direct_sec:
+                sec_pool.add(sid)
+
+            sec_scored_list: list[tuple[float, str]] = []
+            for sid in sec_pool:
+                parent_bonus = max((ch_score_map.get(p, 0.0) * 0.25 for p in sum_parents.get(sid, [])), default=0.0)
+                sec_scored_list.append((_node_score(sid, parent_bonus), sid))
+            sec_scored_list.sort(reverse=True)
+            sec_scored = sec_scored_list[:top_sections]
+            selected_sec_ids = [nid for _, nid in sec_scored]
+            sec_score_map = {nid: sc for sc, nid in sec_scored}
+
+            # Tier 0: Walk SUMMARIZES from top sections down to exact Level-0 blocks/tables
+            # AND blend top direct Level-0 hits (handles books without summaries yet & pinpoint exact spells/tables!)
+            leaf_pool: set[str] = set()
+            for sid in selected_sec_ids:
+                for lid in sum_children.get(sid, []):
+                    if lid in sim_by_id:
+                        leaf_pool.add(lid)
+            direct_leaves = sorted(((_node_score(nid), nid) for nid in l0_leaves), reverse=True)[: max(top_blocks + 6, 16)]
+            for _, lid in direct_leaves:
+                leaf_pool.add(lid)
+
+            leaf_scored_list: list[tuple[float, str]] = []
+            for lid in leaf_pool:
+                parent_bonus = max((sec_score_map.get(p, 0.0) * 0.25 for p in sum_parents.get(lid, [])), default=0.0)
+                leaf_scored_list.append((_node_score(lid, parent_bonus), lid))
+            leaf_scored_list.sort(reverse=True)
+            leaf_scored = leaf_scored_list[:top_blocks]
+            selected_leaf_ids = [nid for _, nid in leaf_scored]
+
+            # Build printed_page -> pdf_page map per book from indexed leaf citations (accurate offset!)
+            printed_to_pdf: dict[str, dict[int, int]] = {}
+            book_filter_sql = ""
+            book_params: list[Any] = []
+            if allowed_books:
+                ph_b = ",".join("?" for _ in allowed_books)
+                book_filter_sql = f" AND LOWER(book_id) IN ({ph_b})"
+                book_params = list(allowed_books)
+            for row_m in conn.execute(
+                f"SELECT book_id, pages_json, citation_json FROM nodes WHERE node_type NOT IN ('book_summary', 'chapter_summary', 'section_summary'){book_filter_sql}",
+                book_params,
+            ).fetchall():
+                bk = (row_m["book_id"] or "").lower()
+                try:
+                    cit = json.loads(row_m["citation_json"] or "{}")
+                    pages_l = json.loads(row_m["pages_json"] or "[]")
+                except Exception:
+                    continue
+                pdf_p = cit.get("pdf_page")
+                if not isinstance(pdf_p, int) and isinstance(cit.get("pdf_pages"), list) and cit["pdf_pages"]:
+                    pdf_p = cit["pdf_pages"][0]
+                pr_p = cit.get("printed_page")
+                if not isinstance(pr_p, int) and pages_l:
+                    pr_p = pages_l[0]
+                if isinstance(pr_p, int) and isinstance(pdf_p, int) and pr_p > 0 and pdf_p > 0:
+                    printed_to_pdf.setdefault(bk, {}).setdefault(pr_p, pdf_p)
+
+            def _map_pages_to_pdf(bk: str, printed_pages: list[Any], citation: dict[str, Any]) -> list[int]:
+                out: list[int] = []
+                if isinstance(citation.get("pdf_pages"), list):
+                    out.extend(int(p) for p in citation["pdf_pages"] if isinstance(p, int) and p > 0)
+                if isinstance(citation.get("pdf_page"), int) and citation["pdf_page"] > 0:
+                    out.append(int(citation["pdf_page"]))
+                if out:
+                    return sorted(set(out))
+                pmap = printed_to_pdf.get(bk.lower()) or {}
+                # Compute median offset fallback for this book if a specific printed page wasn't directly mapped
+                median_off = 0
+                if pmap:
+                    offs = sorted(pdf_v - pr_v for pr_v, pdf_v in pmap.items())
+                    median_off = offs[len(offs) // 2]
+                for p in printed_pages or []:
+                    if isinstance(p, int) and p > 0:
+                        out.append(pmap.get(p, max(1, p + median_off)))
+                return sorted(set(out))
+
+            # Hydrate full rows for all selected nodes across all 4 tiers in one query
+            all_needed = list(dict.fromkeys(selected_book_ids + selected_ch_ids + selected_sec_ids + selected_leaf_ids))
+            rows_by_id: dict[str, sqlite3.Row] = {}
+            if all_needed:
+                ph = ",".join("?" for _ in all_needed)
+                rows_by_id = {
+                    r["id"]: r
+                    for r in conn.execute(f"SELECT * FROM nodes WHERE id IN ({ph})", all_needed).fetchall()
+                }
+
+            # Hydrate 1-hop non-SUMMARIZES graph neighbors for top 6 leaf blocks
+            related_notes: list[dict[str, Any]] = []
+            if selected_leaf_ids:
+                top_l = selected_leaf_ids[:6]
+                ph_l = ",".join("?" for _ in top_l)
+                nbr_edges = conn.execute(
+                    f"SELECT source, target, rel_type FROM edges WHERE source IN ({ph_l}) AND rel_type NOT IN ('SUMMARIZES', 'NEXT_IN_BOOK')",
+                    top_l,
+                ).fetchall()
+                nbr_ids = list(dict.fromkeys(e["target"] for e in nbr_edges if e["target"] not in rows_by_id))[:12]
+                nbr_rows: dict[str, sqlite3.Row] = {}
+                if nbr_ids:
+                    ph_n = ",".join("?" for _ in nbr_ids)
+                    nbr_rows = {
+                        r["id"]: r
+                        for r in conn.execute(f"SELECT * FROM nodes WHERE id IN ({ph_n})", nbr_ids).fetchall()
+                    }
+                seen_nbr: set[str] = set()
+                for e in nbr_edges:
+                    tgt = e["target"]
+                    if tgt in seen_nbr:
+                        continue
+                    nr = nbr_rows.get(tgt) or rows_by_id.get(tgt)
+                    if not nr:
+                        continue
+                    nbk = (nr["book_id"] or "").lower()
+                    if allowed_books and nbk not in allowed_books:
+                        continue
+                    seen_nbr.add(tgt)
+                    cit_n = json.loads(nr["citation_json"] or "{}")
+                    pr_n = json.loads(nr["pages_json"] or "[]")
+                    related_notes.append(
+                        {
+                            "id": tgt,
+                            "source_id": e["source"],
+                            "book_id": nbk,
+                            "node_type": nr["node_type"],
+                            "title": nr["title"],
+                            "relation": e["rel_type"],
+                            "printed_pages": pr_n,
+                            "pdf_pages": _map_pages_to_pdf(nbk, pr_n, cit_n),
+                            "snippet": (nr["content_markdown"] or "")[:500],
+                        }
+                    )
+
+            def _pack_tier(scored_pairs: list[tuple[float, str]], max_md: int = 1200) -> list[dict[str, Any]]:
+                packed: list[dict[str, Any]] = []
+                for sc, nid in scored_pairs:
+                    r = rows_by_id.get(nid)
+                    if not r:
+                        continue
+                    bk = (r["book_id"] or "").lower()
+                    cit = json.loads(r["citation_json"] or "{}")
+                    pr_pages = json.loads(r["pages_json"] or "[]")
+                    pdf_pages = _map_pages_to_pdf(bk, pr_pages, cit)
+                    # Backfill pages for older mid-page summary nodes from SUMMARIZES children or parent chapter
+                    if not pdf_pages and r["node_type"] in self.SUMMARY_NODE_TYPES:
+                        inh: list[int] = []
+                        for rel_id in sum_children.get(nid, [])[:12] + sum_parents.get(nid, [])[:2]:
+                            rr = rows_by_id.get(rel_id)
+                            if rr:
+                                rcit = json.loads(rr["citation_json"] or "{}")
+                                rpr = json.loads(rr["pages_json"] or "[]")
+                                inh.extend(_map_pages_to_pdf(bk, rpr, rcit))
+                        if inh:
+                            pdf_pages = sorted(set(inh))[:8]
+                    sd = json.loads(r["structured_data_json"]) if r["structured_data_json"] else None
+                    packed.append(
+                        {
+                            "id": nid,
+                            "book_id": bk,
+                            "node_type": r["node_type"],
+                            "title": r["title"],
+                            "score": round(sc, 4),
+                            "cosine_768": round(sim_by_id.get(nid, 0.0), 4),
+                            "breadcrumb": json.loads(r["breadcrumb_json"] or "[]"),
+                            "printed_pages": pr_pages,
+                            "pdf_pages": pdf_pages,
+                            "categories": json.loads(r["categories_json"] or "[]"),
+                            "themes": json.loads(r["themes_json"]) if "themes_json" in r.keys() and r["themes_json"] else [],
+                            "intent": r["intent"] or "",
+                            "content_markdown": (r["content_markdown"] or "")[:max_md],
+                            "structured_data": sd,
+                            "parent_ids": sum_parents.get(nid, []),
+                            "child_ids": sum_children.get(nid, [])[:24],
+                        }
+                    )
+                return packed
+
+            return {
+                "used_pyramid": used_pyramid,
+                "books": _pack_tier(book_scored, max_md=1000),
+                "chapters": _pack_tier(ch_scored, max_md=1200),
+                "sections": _pack_tier(sec_scored, max_md=1200),
+                "blocks": _pack_tier(leaf_scored, max_md=2600),
+                "related_notes": related_notes[:8],
+                "printed_to_pdf": printed_to_pdf,
+            }
 
     def get_node_detail(self, node_id: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:

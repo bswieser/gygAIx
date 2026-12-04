@@ -114,6 +114,21 @@
     }
     .meta-tag.mr { background: #3b1f6e; border-color: #a78bfa66; color: #ddd6fe; }
     .meta-tag.direct { background: #134e4a; border-color: #2dd4bf55; color: #99f6e4; }
+    .meta-tag.intent-mode { background: #1e293b; border-color: #38bdf866; color: #bae6fd; font-weight: 600; }
+    .meta-tag.char-fast { background: #422006; border-color: #f59e0b66; color: #fde68a; }
+    .meta-tag.tier1 { background: #064e3b; border-color: #34d39955; color: #a7f3d0; }
+    .pyr-card {
+      background: #0f172a; border: 1px solid #1e3a5f; border-radius: 8px;
+      padding: 8px 10px; margin-bottom: 8px; font-size: 11.5px;
+    }
+    .pyr-tier {
+      font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px;
+      color: var(--accent); margin-top: 6px; margin-bottom: 3px;
+    }
+    .pyr-row {
+      padding: 3px 6px; border-left: 2px solid #334155; margin: 3px 0; color: #cbd5e1;
+      font-size: 11px; line-height: 1.35;
+    }
     .cite-chip {
       display: inline-block; padding: 1px 6px; margin: 0 2px; border-radius: 4px;
       background: #1e3a5f; border: 1px solid #38bdf866; color: #bae6fd;
@@ -256,10 +271,12 @@
           to local <code>gemma4</code>. Ask a broad question on Turn 1, then drill into any spell, table, or rule on Turn 2.
         </p>
         <div class="starter-grid">
+          <button class="starter-btn" onclick="useStarter(this.textContent)">Give me a list of level 4 cleric spells</button>
+          <button class="starter-btn" onclick="useStarter(this.textContent)">What is the best level 4 spell for me?</button>
+          <button class="starter-btn" onclick="useStarter(this.textContent)">Show me my spellbook</button>
+          <button class="starter-btn" onclick="useStarter(this.textContent)">Show me the spells available to me</button>
+          <button class="starter-btn" onclick="useStarter(this.textContent)">Compare Cure Serious Wounds vs Neutralize Poison</button>
           <button class="starter-btn" onclick="useStarter(this.textContent)">List all Sage special fields of study and how much a sage costs</button>
-          <button class="starter-btn" onclick="useStarter(this.textContent)">How does turning undead work in AD&amp;D 1e?</button>
-          <button class="starter-btn" onclick="useStarter(this.textContent)">What are the morale check rules and modifiers in combat?</button>
-          <button class="starter-btn" onclick="useStarter(this.textContent)">What are my level 4 cleric spells?</button>
         </div>
       </div>
     </div>
@@ -533,17 +550,37 @@ function renderChatFeed() {
     wrap.className = `msg ${m.role}`;
     let metaHtml = "";
     if (m.role === "assistant" && m.meta) {
-      const strat = m.meta.strategy_used === "map_reduce"
-        ? `<span class="meta-tag mr">Map-Reduce (${(m.meta.map_reduce_trace || []).length} batches, ${m.meta.stats?.pages_sent || 0}p)</span>`
-        : `<span class="meta-tag direct">Direct (${m.meta.stats?.pages_sent || 0} full pages)</span>`;
+      const ia = m.meta.intent_analysis || {};
+      const modeLabels = {
+        character_sheet_only: "Character Sheet (0-Book)",
+        character_available: "Spells/Options Available",
+        compare_contrast: "Compare & Recommend",
+        general_overview: "General List / Overview",
+        specific_drilldown: "Specific Drill-Down",
+      };
+      const modeBadge = ia.mode
+        ? `<span class="meta-tag intent-mode" title="5W+H Granularity Mode">${esc(modeLabels[ia.mode] || ia.mode)}</span>`
+        : "";
+      const tierBadge = ia.parser_tier === "tier1_deterministic"
+        ? `<span class="meta-tag tier1" title="Zero-LLM deterministic 5W+H parser">Tier-1 (0 LLM)</span>`
+        : (ia.parser_tier ? `<span class="meta-tag" title="Micro-LLM pronoun/context resolver">Tier-2 Rewrite</span>` : "");
+      let strat = "";
+      if (m.meta.strategy_used === "map_reduce") {
+        strat = `<span class="meta-tag mr">Map-Reduce (${(m.meta.map_reduce_trace || []).length} batches, ${m.meta.stats?.pages_sent || 0}p)</span>`;
+      } else if (m.meta.strategy_used === "character_profile") {
+        strat = `<span class="meta-tag char-fast">Character Profile Fast Path</span>`;
+      } else {
+        const pyrLbl = m.meta.pyramid_trace?.used_pyramid ? "Pyramid -> " : "";
+        strat = `<span class="meta-tag direct">${pyrLbl}Direct (${m.meta.stats?.pages_sent || 0} full pages)</span>`;
+      }
       const rq = (m.meta.rewritten_query && m.meta.rewritten_query !== m.meta.orig_query)
-        ? `<span class="meta-tag" title="Rewritten standalone search query">Search: "${esc(m.meta.rewritten_query)}"</span>`
+        ? `<span class="meta-tag" title="Enriched/rewritten standalone search query">Search: "${esc(m.meta.rewritten_query)}"</span>`
         : "";
       const timing = `<span class="meta-tag">${m.meta.stats?.elapsed_s || "?"}s &middot; ${m.meta.stats?.eval_tokens || 0} tok</span>`;
       const chips = (m.meta.sources || []).slice(0, 6).map(s =>
         `<button type="button" class="cite-chip" onclick="openPagePreview('${esc(s.book_id)}', ${s.pdf_page}, '${esc(s.label)}')">${esc(s.label)}</button>`
       ).join("");
-      metaHtml = `<div class="msg-meta">${strat}${rq}${timing}${chips}</div>`;
+      metaHtml = `<div class="msg-meta">${modeBadge}${tierBadge}${strat}${rq}${timing}${chips}</div>`;
     }
     const bodyHtml = m.role === "assistant"
       ? `<div class="md-body">${renderChatMarkdown(m.content, m.meta?.sources || [])}</div>`
@@ -562,12 +599,83 @@ function renderSourcesDrawer(resp) {
   const list = document.getElementById("sourcesList");
   const sources = resp?.sources || [];
   const trace = resp?.map_reduce_trace || [];
+  const ia = resp?.intent_analysis || null;
+  const pyr = resp?.pyramid_trace || null;
   document.getElementById("srcCount").textContent = String(sources.length);
-  if (!sources.length) {
-    list.innerHTML = `<p style="color:var(--muted);">No rulebook pages were matched for the last turn.</p>`;
+
+  let html = "";
+
+  // 1. 5W+H Intent & Granularity Inspector
+  if (ia) {
+    const themes = (ia.themes || []).map(t => `<span class="meta-tag">${esc(t)}</span>`).join(" ");
+    const ents = (ia.compared_entities || []).map(e => `<span class="meta-tag mr">vs: ${esc(e)}</span>`).join(" ");
+    const cp = ia.character_parsed || {};
+    const charBit = cp.present
+      ? `<div><b style="color:var(--warn);">Parsed PC:</b> ${esc(cp.name || "Hero")} &middot; ${esc(cp.class_name || "?")} Lv ${esc(cp.level || "?")}${cp.max_spell_level ? ` (Max Spell Lv ${cp.max_spell_level})` : ""}</div>`
+      : "";
+    html += `
+      <div class="pyr-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+          <strong style="color:#bae6fd;">5W+H Intent Router</strong>
+          <span class="meta-tag ${ia.parser_tier === "tier1_deterministic" ? "tier1" : ""}">${esc(ia.parser_tier || "")}</span>
+        </div>
+        <div style="font-size:11px;color:#cbd5e1;line-height:1.45;">
+          <div><b>Mode:</b> <code>${esc(ia.mode)}</code> &rarr; <i>${esc(ia.five_w_h?.how?.retrieval_strategy || "")}</i></div>
+          <div><b>Search:</b> ${esc(ia.search_query || "")}</div>
+          ${charBit}
+        </div>
+        ${(themes || ents) ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:5px;">${themes}${ents}</div>` : ""}
+      </div>
+    `;
+  }
+
+  // 2. Top-Down Pyramid Path (Book -> Chapter -> Section -> Block) + TOC/Index/Table-List Fast-Path
+  if (pyr && (pyr.book_map_hits?.length || pyr.books?.length || pyr.chapters?.length || pyr.sections?.length || pyr.focused_blocks?.length)) {
+    html += `<div class="pyr-card"><strong style="color:#7dd3fc;">Top-Down Drill-Down (TOC/Index &rarr; Book &rarr; Chapter &rarr; Page &rarr; Block)</strong>`;
+    if (pyr.book_map_hits?.length) {
+      html += `<div class="pyr-tier">TOC / Index / List-of-Tables Fast-Path (0 LLM)</div>` + pyr.book_map_hits.slice(0, 5).map(h => {
+        const p0 = (h.pdf_pages || [])[0];
+        const pr0 = (h.printed_pages || [])[0] || p0 || "";
+        const rollB = h.roll_dice ? ` <span class="meta-tag mr">${esc(h.roll_dice)}</span>` : "";
+        const btn = p0 ? `<button style="padding:1px 5px;font-size:10px;margin-left:5px;" onclick="openPagePreview('${esc(h.book_id)}', ${p0}, '${esc((h.book_id || "").toUpperCase())} p. ${pr0}')">p.${pr0}</button>` : "";
+        return `<div class="pyr-row"><span class="meta-tag tier1">${esc(h.source)}</span> <b>${esc(h.title)}</b>${rollB}${btn}</div>`;
+      }).join("");
+    }
+    if (pyr.books?.length) {
+      html += `<div class="pyr-tier">L3 Book Briefs</div>` + pyr.books.map(b =>
+        `<div class="pyr-row"><b>${esc((b.book_id || "").toUpperCase())}</b> &mdash; ${esc(b.title)} <span style="color:var(--muted);">(${b.score})</span></div>`
+      ).join("");
+    }
+    if (pyr.chapters?.length) {
+      html += `<div class="pyr-tier">L2 Chapters</div>` + pyr.chapters.map(c =>
+        `<div class="pyr-row"><b>${esc(c.title)}</b> <span style="color:var(--muted);">(${esc((c.book_id || "").toUpperCase())}, ${c.printed_pages?.length ? "pp." + c.printed_pages[0] + "-" + c.printed_pages[c.printed_pages.length - 1] : ""})</span></div>`
+      ).join("");
+    }
+    if (pyr.sections?.length) {
+      html += `<div class="pyr-tier">L1 Sections</div>` + pyr.sections.slice(0, 4).map(s =>
+        `<div class="pyr-row">${esc(s.title)} <span style="color:var(--muted);">(${s.printed_pages?.length ? "p." + s.printed_pages.join(",") : ""})</span></div>`
+      ).join("");
+    }
+    if (pyr.focused_blocks?.length) {
+      html += `<div class="pyr-tier">L0 Focused Blocks / Tables</div>` + pyr.focused_blocks.slice(0, 5).map(bl => {
+        const p0 = (bl.pdf_pages || [])[0];
+        const pr0 = (bl.printed_pages || [])[0] || p0 || "";
+        const ti = bl.table_intent || null;
+        const tiBadge = ti
+          ? ` <span class="meta-tag mr" title="${esc(ti.when_to_use || "")}">${esc(ti.table_kind)}${ti.roll_spec ? " · " + esc(ti.roll_spec) : ""}</span>`
+          : "";
+        const btn = p0 ? `<button style="padding:1px 5px;font-size:10px;margin-left:5px;" onclick="openPagePreview('${esc(bl.book_id)}', ${p0}, '${esc((bl.book_id || "").toUpperCase())} p. ${pr0}')">p.${pr0}</button>` : "";
+        return `<div class="pyr-row"><span class="meta-tag">${esc(bl.node_type || "rule")}</span> <b>${esc(bl.title)}</b>${tiBadge}${btn}</div>`;
+      }).join("");
+    }
+    html += `</div>`;
+  }
+
+  if (!sources.length && !trace.length) {
+    html += `<p style="color:var(--muted);">${resp?.strategy_used === "character_profile" ? "Answered directly from Character Profile (0 book pages needed)." : "No rulebook pages were matched for the last turn."}</p>`;
+    list.innerHTML = html;
     return;
   }
-  let html = "";
   if (trace.length) {
     html += `<div style="font-size:11px;font-weight:700;color:var(--purple);text-transform:uppercase;margin-bottom:6px;">Map-Reduce Scan (${trace.length} batches)</div>`;
     for (const b of trace) {

@@ -103,9 +103,13 @@ def _split_chapter_into_sections(chapter_md: str, chapter_meta: dict[str, Any], 
                 raw_sections.append(
                     {"title": cur_title, "anchor": cur_anchor, "text": "\n".join(cur_lines).strip()}
                 )
+                cur_lines = [ln]
+            else:
+                # Preserve leading `<!-- source: ... -->` page markers right before the first heading!
+                leading_markers = [x for x in cur_lines if x.strip().startswith("<!--")]
+                cur_lines = leading_markers + [ln]
             cur_title = m_h2.group(1).strip()
             cur_anchor = pending_anchor or slugify_anchor(cur_title)
-            cur_lines = [ln]
             pending_anchor = None
             continue
         cur_lines.append(ln)
@@ -127,11 +131,53 @@ def _split_chapter_into_sections(chapter_md: str, chapter_meta: dict[str, Any], 
             sec["sub_headings"] = [sec["title"]]
             merged.append(sec)
 
+    def _extract_pages_with_carry(
+        chunk_txt: str,
+        last_printed: Optional[int],
+        last_pdf: Optional[int],
+    ) -> tuple[list[int], list[int], Optional[int], Optional[int]]:
+        pr_found = [int(x) for x in re.findall(r"printed:(\d+)", chunk_txt)]
+        # Also catch inline heading citation badges like <sub>`[DMG p. 33]`</sub>
+        pr_found.extend(int(x) for x in re.findall(r"<sub>`\[[A-Za-z0-9_-]+\s+p\.\s*(\d+)\]`</sub>", chunk_txt))
+        pdf_found = [int(x) for x in re.findall(r"pdf:(\d+)", chunk_txt)]
+
+        if pr_found:
+            cur_last_pr = pr_found[-1]
+            # If the chunk starts with prose before its first page break, it also spans the previous page!
+            first_marker = re.search(r"(?:printed:\d+|<sub>`\[[A-Za-z0-9_-]+\s+p\.\s*\d+\]`</sub>)", chunk_txt)
+            if last_printed is not None and first_marker and first_marker.start() > 120:
+                pr_found.insert(0, last_printed)
+            pr_pages = sorted(set(pr_found))
+        elif last_printed is not None:
+            pr_pages = [last_printed]
+            cur_last_pr = last_printed
+        else:
+            pr_pages = sorted(set(chapter_meta.get("printed_pages") or []))[:1]
+            cur_last_pr = pr_pages[-1] if pr_pages else None
+
+        if pdf_found:
+            cur_last_pdf = pdf_found[-1]
+            first_pdf = re.search(r"pdf:\d+", chunk_txt)
+            if last_pdf is not None and first_pdf and first_pdf.start() > 120:
+                pdf_found.insert(0, last_pdf)
+            pdf_pages = sorted(set(pdf_found))
+        elif last_pdf is not None:
+            pdf_pages = [last_pdf]
+            cur_last_pdf = last_pdf
+        else:
+            pdf_pages = []
+            cur_last_pdf = None
+
+        return pr_pages, pdf_pages, cur_last_pr, cur_last_pdf
+
     final_sections: list[dict[str, Any]] = []
+    carry_printed: Optional[int] = (chapter_meta.get("printed_pages") or [None])[0]
+    carry_pdf: Optional[int] = None
+
     for idx, sec in enumerate(merged):
         txt = sec["text"]
         if len(txt) <= max_section_chars:
-            sec_pages = sorted(set(int(x) for x in re.findall(r"printed:(\d+)", txt)))
+            sec_pages, sec_pdf_pages, carry_printed, carry_pdf = _extract_pages_with_carry(txt, carry_printed, carry_pdf)
             final_sections.append(
                 {
                     "index": len(final_sections),
@@ -140,6 +186,7 @@ def _split_chapter_into_sections(chapter_md: str, chapter_meta: dict[str, Any], 
                     "title": sec["title"],
                     "sub_headings": sec.get("sub_headings") or [sec["title"]],
                     "printed_pages": sec_pages,
+                    "pdf_pages": sec_pdf_pages,
                     "text": txt,
                     "content_hash": _sha16(txt),
                 }
@@ -152,7 +199,7 @@ def _split_chapter_into_sections(chapter_md: str, chapter_meta: dict[str, Any], 
             for para in paras:
                 if buf and sum(len(x) for x in buf) + len(para) > max_section_chars:
                     chunk_txt = "\n\n".join(buf)
-                    sec_pages = sorted(set(int(x) for x in re.findall(r"printed:(\d+)", chunk_txt)))
+                    sec_pages, sec_pdf_pages, carry_printed, carry_pdf = _extract_pages_with_carry(chunk_txt, carry_printed, carry_pdf)
                     final_sections.append(
                         {
                             "index": len(final_sections),
@@ -161,6 +208,7 @@ def _split_chapter_into_sections(chapter_md: str, chapter_meta: dict[str, Any], 
                             "title": f"{sec['title']} (Part {part_i})",
                             "sub_headings": sec.get("sub_headings") or [sec["title"]],
                             "printed_pages": sec_pages,
+                            "pdf_pages": sec_pdf_pages,
                             "text": chunk_txt,
                             "content_hash": _sha16(chunk_txt),
                         }
@@ -171,7 +219,7 @@ def _split_chapter_into_sections(chapter_md: str, chapter_meta: dict[str, Any], 
                     buf.append(para)
             if buf:
                 chunk_txt = "\n\n".join(buf)
-                sec_pages = sorted(set(int(x) for x in re.findall(r"printed:(\d+)", chunk_txt)))
+                sec_pages, sec_pdf_pages, carry_printed, carry_pdf = _extract_pages_with_carry(chunk_txt, carry_printed, carry_pdf)
                 final_sections.append(
                     {
                         "index": len(final_sections),
@@ -180,6 +228,7 @@ def _split_chapter_into_sections(chapter_md: str, chapter_meta: dict[str, Any], 
                         "title": f"{sec['title']} (Part {part_i})" if part_i > 1 else sec["title"],
                         "sub_headings": sec.get("sub_headings") or [sec["title"]],
                         "printed_pages": sec_pages,
+                        "pdf_pages": sec_pdf_pages,
                         "text": chunk_txt,
                         "content_hash": _sha16(chunk_txt),
                     }

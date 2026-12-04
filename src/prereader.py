@@ -222,6 +222,78 @@ def parse_toc_text(raw_pages: list[dict[str, Any]], book_map: dict[str, Any]) ->
     return chapters, toc_by_page
 
 
+_TABLE_TITLE_CUE_RE = re.compile(r"\b(table|chart|matrix|matrices|list of spells|spell list|encounters?)\b", re.I)
+
+
+def parse_list_of_tables_text(
+    raw_pages: list[dict[str, Any]],
+    book_map: dict[str, Any],
+    *,
+    chapters: Optional[list[dict[str, Any]]] = None,
+    page_topics: Optional[dict[str, list[str]]] = None,
+) -> list[dict[str, Any]]:
+    """
+    Parses dedicated 'List of Tables' / 'Index of Tables & Charts' pages into a structured
+    `table_directory` (`[{title, printed_page, pdf_page, source}]`), and supplements it with
+    any explicit table/chart/matrix entries discovered in the TOC or Back-of-Book Index.
+    """
+    directory: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+
+    def _add(title: str, pnum: int, source: str) -> None:
+        clean = re.sub(r"[\._…]+$", "", title).strip(" -—–:*•|")
+        clean = re.sub(r"\s+", " ", clean).strip()
+        if len(clean) < 3 or clean.isdigit() or pnum <= 0 or pnum > 600:
+            return
+        key = (clean.upper(), int(pnum))
+        if key in seen:
+            return
+        seen.add(key)
+        directory.append(
+            {
+                "title": clean,
+                "printed_page": int(pnum),
+                "pdf_page": resolve_pdf_page_from_anchors(int(pnum), book_map),
+                "source": source,
+            }
+        )
+
+    # 1. Dedicated List of Tables / Charts pages
+    for rp in raw_pages or []:
+        for raw_line in (rp.get("text") or "").splitlines():
+            line = raw_line.strip()
+            if not line or len(line) < 4:
+                continue
+            up = line.upper()
+            if up in ("LIST OF TABLES", "TABLES AND CHARTS", "INDEX OF TABLES", "LIST OF CHARTS", "TABLES"):
+                continue
+            # Match `Title ....... 74` or `Title (p. 74)` or `Title, pp. 74-75`
+            m = re.match(r"^[—–\-\*•\s]*(.+?)(?:[\.\s_…]{2,}|\s*\(?pp?\.?\s*|\s+)(\d{1,3})(?:\s*[-–]\s*\d{1,3})?\)?\s*$", line)
+            if not m:
+                continue
+            _add(m.group(1), int(m.group(2)), "list_of_tables")
+
+    # 2. Supplement from TOC chapters/subsections that explicitly name a Table / Chart / Matrix
+    for ch in chapters or []:
+        if _TABLE_TITLE_CUE_RE.search(ch.get("title") or ""):
+            _add(ch["title"], int(ch.get("printed_start") or 0), "toc")
+        for sub in ch.get("subsections") or []:
+            if _TABLE_TITLE_CUE_RE.search(sub.get("title") or ""):
+                _add(sub["title"], int(sub.get("printed_page") or 0), "toc")
+
+    # 3. Supplement from Back-of-Book Index entries mentioning Table / Chart / Matrix
+    for p_str, topics in (page_topics or {}).items():
+        if not str(p_str).isdigit():
+            continue
+        pnum = int(p_str)
+        for topic in topics or []:
+            if _TABLE_TITLE_CUE_RE.search(topic or ""):
+                _add(topic, pnum, "index")
+
+    directory.sort(key=lambda x: (x["printed_page"], x["title"].lower()))
+    return directory
+
+
 def parse_glossary_text(raw_pages: list[dict[str, Any]]) -> tuple[dict[str, str], dict[str, list[str]], list[dict[str, Any]]]:
     """
     Parses Glossary `Term — Definition` entries, `(Also gp)` aliases, and `(see PHB, p. 120)` cross-book refs.
@@ -457,20 +529,22 @@ class BookPreReader:
         toc_pages = list(toc_override) if toc_override else []
         glossary_pages = list(glossary_override) if glossary_override else []
         index_pages = list(index_override) if index_override else []
+        tables_toc_pages: list[int] = []
 
         if not toc_pages:
-            self.log("Scanning front pages (1..10) for Table of Contents...")
+            self.log("Scanning front pages (1..10) for Table of Contents & List of Tables...")
             in_toc = False
             for p in range(1, min(11, self.total_pages + 1)):
                 hdr = self._read_top_header(p).upper()
-                if "CONTENTS" in hdr:
+                if any(k in hdr for k in ("LIST OF TABLES", "TABLES AND CHARTS", "LIST OF CHARTS", "INDEX OF TABLES")):
+                    tables_toc_pages.append(p)
+                    self.log(f"  p-{p}: detected LIST OF TABLES ({hdr})")
+                elif "CONTENTS" in hdr:
                     toc_pages.append(p)
                     in_toc = True
                     self.log(f"  p-{p}: detected TOC header ({hdr})")
                 elif in_toc:
-                    # Check if this is a continuation TOC page (usually has no big chapter banner or says CONTENTS)
                     if hdr in ("NONE", "") or "PREFACE" not in hdr and "INTRODUCTION" not in hdr and len(toc_pages) < 4:
-                        # Quick check: see if right half has numbers
                         toc_pages.append(p)
                         self.log(f"  p-{p}: probable TOC continuation ({hdr})")
                     else:
@@ -478,16 +552,20 @@ class BookPreReader:
 
         if not glossary_pages or not index_pages:
             back_start = max(1, self.total_pages - 17)
-            self.log(f"Scanning back pages ({back_start}..{self.total_pages}) for Glossary & Index...")
+            self.log(f"Scanning back pages ({back_start}..{self.total_pages}) for Glossary, Index & List of Tables...")
             for p in range(back_start, self.total_pages + 1):
                 hdr = self._read_top_header(p).upper()
-                if not glossary_override and "GLOSSARY" in hdr:
+                if any(k in hdr for k in ("LIST OF TABLES", "TABLES AND CHARTS", "INDEX OF TABLES", "LIST OF CHARTS")):
+                    tables_toc_pages.append(p)
+                    self.log(f"  p-{p}: detected LIST OF TABLES ({hdr})")
+                elif not glossary_override and "GLOSSARY" in hdr:
                     glossary_pages.append(p)
                     self.log(f"  p-{p}: detected GLOSSARY ({hdr})")
                 elif not index_override and "INDEX" in hdr:
                     index_pages.append(p)
                     self.log(f"  p-{p}: detected INDEX ({hdr})")
 
+        self.detected_tables_toc_pages = sorted(set(tables_toc_pages))
         return sorted(set(toc_pages)), sorted(set(glossary_pages)), sorted(set(index_pages))
 
     def calibrate_page_anchors(self, extra_pages: Optional[list[int]] = None) -> tuple[list[dict[str, int]], int]:
@@ -589,6 +667,12 @@ class BookPreReader:
                 "- Preserve every `Term — Definition` entry, parenthetical aliases like `(Also gp)`, and book citations like `(see PHB, p. 120)`.\n"
                 "- Output ONLY the transcribed text."
             ),
+            "tables_toc": (
+                "Transcribe this AD&D 1e List of Tables / Charts column verbatim line by line.\n"
+                "- Keep EVERY table or chart name and its EXACT page number at the end of each line.\n"
+                "- Format each line cleanly like: TABLE NAME ...... 74\n"
+                "- Output ONLY the transcribed lines."
+            ),
             "index": (
                 "Transcribe this AD&D 1e back-of-book Index column verbatim line by line.\n"
                 "- Preserve EVERY topic entry, indented sub-entry, `see ...` / `See also ...` cross-reference, and EVERY page number or range (e.g., 34, 66-67).\n"
@@ -621,6 +705,7 @@ class BookPreReader:
         toc_pages: Optional[list[int]] = None,
         glossary_pages: Optional[list[int]] = None,
         index_pages: Optional[list[int]] = None,
+        tables_toc_pages: Optional[list[int]] = None,
         force: bool = False,
         stop_event=None,
     ) -> dict[str, Any]:
@@ -633,10 +718,11 @@ class BookPreReader:
 
         # 1. Locate structural pages
         toc_p, gloss_p, idx_p = self.locate_structural_pages(toc_pages, glossary_pages, index_pages)
-        self.log(f"  Structural pages -> TOC={toc_p}, Glossary={gloss_p}, Index={idx_p}")
+        tbl_toc_p = sorted(set(tables_toc_pages)) if tables_toc_pages else list(getattr(self, "detected_tables_toc_pages", []))
+        self.log(f"  Structural pages -> TOC={toc_p}, TablesTOC={tbl_toc_p}, Glossary={gloss_p}, Index={idx_p}")
 
         # 2. Piecewise page-offset calibration
-        boundary_extras = [p for p in (toc_p[:1] + gloss_p[:1] + idx_p[:1]) if p]
+        boundary_extras = [p for p in (toc_p[:1] + tbl_toc_p[:1] + gloss_p[:1] + idx_p[:1]) if p]
         anchors, med_offset = self.calibrate_page_anchors(extra_pages=boundary_extras)
 
         book_map: dict[str, Any] = {
@@ -644,6 +730,7 @@ class BookPreReader:
             "total_pages": self.total_pages,
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "toc_pages": toc_p,
+            "tables_toc_pages": tbl_toc_p,
             "glossary_pages": gloss_p,
             "index_pages": idx_p,
             "page_offset": med_offset,
@@ -680,6 +767,16 @@ class BookPreReader:
         page_topics, index_metanyms, see_also_edges = parse_index_text(raw_idx)
         self.log(f"  Parsed Index topics for {len(page_topics)} printed pages, {len(index_metanyms)} `see` metanyms, {len(see_also_edges)} `See also` edges.")
 
+        # 6. Decode & parse dedicated List of Tables / Charts (plus TOC/Index table harvest)
+        raw_tbl_toc: list[dict[str, Any]] = []
+        for p in tbl_toc_p:
+            if stop_event and stop_event.is_set():
+                break
+            self.log(f"  Pre-reading List of Tables p-{p}...")
+            raw_tbl_toc.append({"pdf_page": p, "text": self._decode_structural_page(p, "tables_toc", expected_cols=2, force=force)})
+        table_directory = parse_list_of_tables_text(raw_tbl_toc, book_map, chapters=chapters, page_topics=page_topics)
+        self.log(f"  Compiled Table Directory with {len(table_directory)} named tables/charts.")
+
         # Legacy flat toc dict for backward compatibility
         flat_toc = {p: ", ".join(titles) for p, titles in toc_by_page.items()}
 
@@ -688,6 +785,7 @@ class BookPreReader:
                 "chapters": chapters,
                 "toc_by_page": toc_by_page,
                 "toc": flat_toc,
+                "table_directory": table_directory,
                 "page_topics": page_topics,
                 "seed_glossary": seed_glossary,
                 "seed_metanyms": seed_metanyms,
@@ -696,6 +794,7 @@ class BookPreReader:
                 "cross_book_refs": cross_book_refs,
                 "stats": {
                     "chapters": len(chapters),
+                    "table_directory": len(table_directory),
                     "glossary_terms": len(seed_glossary),
                     "indexed_pages": len(page_topics),
                     "index_metanyms": len(index_metanyms),
@@ -730,6 +829,7 @@ def main():
     parser.add_argument("--book-id", type=str, default=None)
     parser.add_argument("--vlm-url", type=str, default=DEFAULT_VLM_URL)
     parser.add_argument("--toc", type=str, default=None, help="Manual TOC PDF pages, e.g. '4-7'")
+    parser.add_argument("--tables-toc", type=str, default=None, help="Manual List of Tables/Charts PDF pages, e.g. '8-9'")
     parser.add_argument("--glossary", type=str, default=None, help="Manual Glossary PDF pages, e.g. '227-230'")
     parser.add_argument("--index", type=str, default=None, help="Manual Index PDF pages, e.g. '231-235'")
     parser.add_argument("--force", action="store_true", help="Ignore cached TOC/Glossary/Index OCR files")
@@ -740,6 +840,7 @@ def main():
         toc_pages=parse_page_spec(args.toc, max_page=pr.total_pages),
         glossary_pages=parse_page_spec(args.glossary, max_page=pr.total_pages),
         index_pages=parse_page_spec(args.index, max_page=pr.total_pages),
+        tables_toc_pages=parse_page_spec(args.tables_toc, max_page=pr.total_pages),
         force=args.force,
     )
 

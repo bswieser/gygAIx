@@ -1,4 +1,4 @@
-"""Unit tests for `src/rules_chat.py` (10-page context budget, history compaction, follow-up rewrite, Direct vs Map-Reduce)."""
+"""Unit tests for `src/chat_intent.py`, `src/semantic_index.py` hierarchical pyramid drill-down, and `src/rules_chat.py`."""
 from __future__ import annotations
 
 import json
@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from src.book_summarizer import _split_chapter_into_sections
+from src.chat_intent import analyze_chat_intent, parse_character_profile
 from src.rules_chat import (
     PAGE_CHARS,
     compact_chat_history,
@@ -13,6 +15,7 @@ from src.rules_chat import (
     rewrite_followup_query,
     run_rules_chat_turn,
 )
+from src.semantic_index import RulesKnowledgeBase
 
 
 class _StubLLM:
@@ -55,6 +58,214 @@ class _StubKB:
         return _Ctx()
 
 
+class _OfflineHashEmbedder:
+    """Fast deterministic 768-d embedder for unit tests (zero network calls)."""
+    online = False
+    model = "offline_hash_768_fallback"
+
+    def _vec(self, text: str):
+        import numpy as np
+        v = np.zeros(768, dtype=np.float32)
+        for tok in text.lower().split():
+            h = hash(tok.strip(".,:;!?()[]")) % 768
+            v[h] += 1.0
+        n = float(np.linalg.norm(v))
+        if n > 0:
+            v /= n
+        return v
+
+    def embed_documents_batch(self, texts: list[str], batch_size: int = 32):
+        return [self._vec(t) for t in texts], self.model
+
+    def embed_query(self, text: str):
+        return self._vec(text), self.model
+
+
+class TestChatIntentAndPyramid(unittest.TestCase):
+    def test_parse_character_profile_extracts_class_level_abilities_and_spells(self):
+        txt = (
+            "Aldric, Level 7 Cleric (WIS 16, STR 14, HP 44/44, AC 2).\n"
+            "Memorized: Cure Serious Wounds, Neutralize Poison, Hold Person\n"
+            "Spellbook: Detect Magic, Bless\n"
+        )
+        parsed = parse_character_profile(txt)
+        self.assertTrue(parsed["present"])
+        self.assertEqual(parsed["name"], "Aldric")
+        self.assertEqual(parsed["class_name"], "cleric")
+        self.assertEqual(parsed["level"], 7)
+        self.assertEqual(parsed["abilities"]["WIS"], 16)
+        self.assertEqual(parsed["max_spell_level"], 4)
+        self.assertIn("Cure Serious Wounds", parsed["memorized_spells"])
+        self.assertIn("Bless", parsed["spellbook_spells"])
+
+    def test_tier1_intent_distinguishes_all_five_modes_with_zero_llm_calls(self):
+        char_txt = "Aldric, Level 7 Cleric (WIS 16). Memorized: Cure Serious Wounds, Protection from Evil."
+        stub = _StubLLM([])
+
+        # 1. Pure character sheet / spellbook inspection
+        r_sheet = analyze_chat_intent("show me my spellbook", character_text=char_txt, llm_client=stub)
+        self.assertEqual(r_sheet["mode"], "character_sheet_only")
+        self.assertFalse(r_sheet["needs_books"])
+        self.assertEqual(r_sheet["parser_tier"], "tier1_deterministic")
+
+        # 2. Spells available to me (character-scoped)
+        r_avail = analyze_chat_intent("show me the spells available to me", character_text=char_txt, llm_client=stub)
+        self.assertEqual(r_avail["mode"], "character_available")
+        self.assertTrue(r_avail["needs_books"])
+        self.assertIn("cleric", r_avail["search_query"].lower())
+        self.assertIn("level 1 to 4", r_avail["search_query"].lower())
+
+        # 3. General list / overview with shorthand normalization ("l4")
+        r_gen = analyze_chat_intent("give me a list of l4 spells", character_text=char_txt, llm_client=stub)
+        self.assertEqual(r_gen["mode"], "general_overview")
+        self.assertEqual(r_gen["spell_level"], 4)
+        self.assertIn("level 4", r_gen["search_query"].lower())
+        self.assertIn("cleric", r_gen["search_query"].lower())
+
+        # 4. Compare & contrast (both open-ended "best for me" and explicit "X vs Y")
+        r_best = analyze_chat_intent("what is the best l4 spell for me?", character_text=char_txt, llm_client=stub)
+        self.assertEqual(r_best["mode"], "compare_contrast")
+        self.assertEqual(r_best["spell_level"], 4)
+
+        r_vs = analyze_chat_intent("Compare Cure Serious Wounds vs Neutralize Poison", character_text=char_txt, llm_client=stub)
+        self.assertEqual(r_vs["mode"], "compare_contrast")
+        self.assertEqual(r_vs["compared_entities"], ["Cure Serious Wounds", "Neutralize Poison"])
+
+        # 5. Specific drill-down
+        r_spec = analyze_chat_intent("Tell me about Cure Serious Wounds", character_text=char_txt, llm_client=stub)
+        self.assertEqual(r_spec["mode"], "specific_drilldown")
+
+        # Confirm ZERO LLM calls were needed for any of these 6 queries!
+        self.assertEqual(len(stub.calls), 0)
+
+    def test_split_chapter_sections_inherits_pages_across_midpage_splits(self):
+        # Simulates a section that starts after a page marker on printed p.33 (pdf p.34)
+        ch_md = (
+            "<!-- source: dmg pdf:34 printed:33 -->\n"
+            "## Sages <sub>`[DMG p. 33]`</sub>\n"
+            + ("Sage fields prose. " * 260)
+            + "\n\n## Information Discovery Time And Cost Table <sub>`[DMG p. 33]`</sub>\n"
+            + ("Table row detail. " * 260)
+            + "\n\n## Continued Notes\n"
+            + ("More mid-page notes with no new page comment. " * 140)
+        )
+        secs = _split_chapter_into_sections(ch_md, {"title": "HIRELINGS", "slug": "hirelings", "printed_pages": [33]})
+        self.assertGreaterEqual(len(secs), 2)
+        for s in secs:
+            self.assertIn(33, s["printed_pages"])
+            self.assertIn(34, s["pdf_pages"])
+
+    def test_real_sqlite_hierarchical_book_chapter_section_page_block_drilldown(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "test_rules.db"
+            kb = RulesKnowledgeBase(db_path=db_path)
+            kb.embedder = _OfflineHashEmbedder()
+
+            # Insert Level 0 leaf blocks (with printed_page = pdf_page - 1 offset!)
+            book_json = {
+                "book_id": "ph",
+                "pages": [
+                    {
+                        "pdf_page": 52,
+                        "printed_page": 51,
+                        "blocks": [
+                            {"id": "p-52:b1", "role": "header", "content": "Cleric 4th Level Spells", "breadcrumb": ["SPELLS", "Cleric 4th Level"]},
+                            {"id": "p-52:b2", "role": "paragraph", "content": "Cure Serious Wounds: Heals 2d8+1 hit points. Range: Touch. Duration: Permanent.", "breadcrumb": ["SPELLS", "Cleric 4th Level"]},
+                        ],
+                    },
+                    {
+                        "pdf_page": 53,
+                        "printed_page": 52,
+                        "blocks": [
+                            {"id": "p-53:b1", "role": "header", "content": "Neutralize Poison", "breadcrumb": ["SPELLS", "Cleric 4th Level"]},
+                            {"id": "p-53:b2", "role": "paragraph", "content": "Neutralize Poison: Detoxifies any poison on touch. Duration: Permanent.", "breadcrumb": ["SPELLS", "Cleric 4th Level"]},
+                        ],
+                    },
+                ],
+            }
+            kb.index_book(book_json, {})
+            leaves = kb.get_leaf_nodes("ph")
+            leaf_ids = [l["id"] for l in leaves]
+
+            # Upsert Level 3 Book -> Level 2 Chapter -> Level 1 Section Pyramid + SUMMARIZES edges
+            summary_nodes = [
+                {
+                    "id": "ph:book_summary",
+                    "node_type": "book_summary",
+                    "title": "Players Handbook (Book Brief)",
+                    "breadcrumb": ["PH", "BOOK_BRIEF"],
+                    "pages": [],
+                    "content_markdown": "Core AD&D 1e player rules, classes, and complete cleric and magic-user spell lists.",
+                },
+                {
+                    "id": "ph:ch_summary:spells",
+                    "node_type": "chapter_summary",
+                    "title": "Spells",
+                    "breadcrumb": ["PH", "Spells"],
+                    "pages": [51, 52],
+                    "content_markdown": "Complete cleric, druid, magic-user, and illusionist spells including 4th level cleric spells.",
+                },
+                {
+                    "id": "ph:sec_summary:cleric-4th",
+                    "node_type": "section_summary",
+                    "title": "Cleric 4th Level Spells",
+                    "breadcrumb": ["PH", "Spells", "Cleric 4th Level Spells"],
+                    "pages": [51, 52],
+                    "content_markdown": "Covers Cure Serious Wounds (2d8+1 healing) and Neutralize Poison for 7th+ level clerics.",
+                },
+            ]
+            summary_edges = [
+                {"source": "ph:book_summary", "target": "ph:ch_summary:spells", "type": "SUMMARIZES"},
+                {"source": "ph:ch_summary:spells", "target": "ph:sec_summary:cleric-4th", "type": "SUMMARIZES"},
+            ] + [{"source": "ph:sec_summary:cleric-4th", "target": lid, "type": "SUMMARIZES"} for lid in leaf_ids]
+            kb.upsert_summary_nodes("ph", summary_nodes, summary_edges)
+
+            # Execute True Top-Down Pyramid Drill-Down!
+            pyr = kb.hierarchical_drill_down("Cure Serious Wounds cleric level 4 spell", book_ids=["ph"])
+            self.assertTrue(pyr["used_pyramid"])
+            self.assertEqual(pyr["books"][0]["id"], "ph:book_summary")
+            self.assertEqual(pyr["chapters"][0]["id"], "ph:ch_summary:spells")
+            self.assertEqual(pyr["sections"][0]["id"], "ph:sec_summary:cleric-4th")
+            # Confirm printed pages [51, 52] accurately resolved to pdf_pages [52, 53]!
+            self.assertEqual(pyr["sections"][0]["pdf_pages"], [52, 53])
+            self.assertTrue(any("Cure Serious Wounds" in b["content_markdown"] for b in pyr["blocks"]))
+
+            # Also verify compare_contrast drills into BOTH Cure Serious Wounds and Neutralize Poison!
+            ws = Path(td)
+            pdir = ws / "ph" / "pages_decoded"
+            pdir.mkdir(parents=True, exist_ok=True)
+            for pdf_p, pr_p, body in [
+                (52, 51, "### Cure Serious Wounds\nHeals 2d8+1 hit points. Range: Touch."),
+                (53, 52, "### Neutralize Poison\nDetoxifies any poison in a creature or object."),
+            ]:
+                (pdir / f"decoded_p-{pdf_p}.json").write_text(
+                    json.dumps({
+                        "page_id": f"p-{pdf_p}",
+                        "pdf_page": pdf_p,
+                        "printed_page": pr_p,
+                        "canonical_markdown": body,
+                        "blocks": [{"id": f"p-{pdf_p}:b1", "role": "paragraph", "content": body}],
+                    }),
+                    encoding="utf-8",
+                )
+
+            stub = _StubLLM(["| Spell | Effect |\n|---|---|\n| Cure Serious Wounds | 2d8+1 HP [PH p. 51] |\n| Neutralize Poison | Detoxifies poison [PH p. 52] |"])
+            res = run_rules_chat_turn(
+                messages=[{"role": "user", "content": "Compare Cure Serious Wounds vs Neutralize Poison"}],
+                kb=kb,
+                workspace_dir=ws,
+                llm_client=stub,
+                character_text="Aldric, Level 7 Cleric (WIS 16). Facing venomous giant spiders.",
+            )
+            self.assertEqual(res["intent_analysis"]["mode"], "compare_contrast")
+            self.assertTrue(res["pyramid_trace"]["used_pyramid"])
+            sent_prompt = stub.calls[-1]["prompt"]
+            self.assertIn("COMPARE, CONTRAST & TACTICAL RECOMMENDATION", sent_prompt)
+            self.assertIn("Cure Serious Wounds", sent_prompt)
+            self.assertIn("Neutralize Poison", sent_prompt)
+            self.assertIn("TOP-DOWN FOCUSED BLOCKS", sent_prompt)
+
+
 class TestRulesChat(unittest.TestCase):
     def _seed_pages(self, ws: Path, book_id: str, pages: dict[int, str]) -> None:
         pdir = ws / book_id / "pages_decoded"
@@ -70,6 +281,23 @@ class TestRulesChat(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
+
+    def test_character_sheet_only_skips_book_retrieval(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            kb = _StubKB(fast_hits=[])
+            stub = _StubLLM(["Your spellbook contains: Magic Missile, Sleep, Web."])
+            res = run_rules_chat_turn(
+                messages=[{"role": "user", "content": "Show me my spellbook"}],
+                kb=kb,
+                workspace_dir=ws,
+                llm_client=stub,
+                character_text="Morden, Level 3 Magic-User.\nSpellbook: Magic Missile, Sleep, Web.",
+            )
+            self.assertEqual(res["strategy_used"], "character_profile")
+            self.assertEqual(res["intent_analysis"]["mode"], "character_sheet_only")
+            self.assertEqual(res["stats"]["pages_sent"], 0)
+            self.assertIn("CHARACTER SHEET FAST PATH", stub.calls[-1]["prompt"])
 
     def test_compact_chat_history_summarizes_when_over_1_page_budget(self):
         big_msgs = []
@@ -130,7 +358,6 @@ class TestRulesChat(unittest.TestCase):
             self.assertIn("character", res["budget"]["slots"])
             self.assertIn("history", res["budget"]["slots"])
             self.assertIn("rules", res["budget"]["slots"])
-            # Confirm all 4 campaign slots were included in the prompt sent to gemma4
             sent_prompt = stub.calls[-1]["prompt"]
             self.assertIn("Aldric, Lv 7 Cleric", sent_prompt)
             self.assertIn("obsidian orb", sent_prompt)
@@ -145,7 +372,6 @@ class TestRulesChat(unittest.TestCase):
                 for i, p in enumerate(range(40, 48))
             ]
             kb = _StubKB(fast_hits=fast_hits)
-            # 8 pages in batches of 3 -> 3 map calls + 1 reduce synthesis call
             stub = _StubLLM([
                 "- Spell_40, Spell_41, Spell_42 [DMG p. 39-41]",
                 "- Spell_43, Spell_44, Spell_45 [DMG p. 42-44]",
