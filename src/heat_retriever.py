@@ -1,16 +1,25 @@
 """
-Multi-Signal Heat-Based Chunk Retriever & Spreading Activation Engine (`src/heat_retriever.py`).
+Multi-Signal Signed Heat-Based Chunk Retriever & Lateral Inhibition Engine (`src/heat_retriever.py`).
 
-Implements ADR-013 (100% content-agnostic, works on ANY manual):
-  1. Injects heat onto atomic Level-0 blocks/factoids from 4 complementary signals:
-       - Stage-0 Structural Corridor (TOC / List of Tables / Back-of-Book Index)
-       - Top-Down Pyramid + 768-d Dense Vector RAG + FTS5 BM25 (fair cross-book scoring)
-       - 5W+1H GraphRAG Intersection & Dynamic Sibling Cooling (`WHO`, `HOW:level`, `WHAT`)
-       - Decaying Multi-Turn Thermal Carryover (`prior_heat * decay`)
-  2. Diffuses heat 1 hop across structural & semantic edges (`RELATES_TO`, `NEXT_ON_PAGE`,
-     `SEE_ALSO`, `REFERENCES`, `DEFINED_IN_GLOSSARY`) so headers, captions, footnotes, and
-     continuations travel with hot blocks while unrelated cold columns stay at 0.0!
-  3. Packs the hottest contiguous block clusters (sorted in natural reading order per page)
+Implements ADR-013 & ADR-015 (100% content-agnostic, works on ANY manual):
+  Pass 1 — Excitatory Injection & Diffusion (`+w`):
+    1. Injects positive heat onto atomic Level-0 blocks/factoids from 4 complementary signals:
+         - Stage-0 Structural Corridor (TOC / List of Tables / Back-of-Book Index)
+         - Top-Down Pyramid + 768-d Dense Vector RAG + FTS5 BM25 (fair cross-book scoring)
+         - 5W+1H GraphRAG Intersection (`WHO`, `HOW:level`, `WHAT`)
+         - Decaying Multi-Turn Thermal Carryover (`prior_heat * decay`)
+    2. Diffuses heat 1 hop across structural & semantic edges (`RELATES_TO`, `NEXT_ON_PAGE`,
+       `SEE_ALSO`, `REFERENCES`, `DEFINED_IN_GLOSSARY`) so headers, captions, footnotes, and
+       continuations travel with hot blocks while unrelated cold columns stay at 0.0!
+  Pass 2 — Signed Lateral Inhibition / "Mexican-Hat" Suppression (`-alpha * w`, ADR-015):
+    3. Fires sparse negative inhibitory signals along learned tension edges in SQLite:
+         - `DISJOINT_SIBLING`: learned per-book sibling cliques (e.g., classes/factions/levels)
+           cool rival concepts without any hardcoded dictionaries (with multi-target exemption!).
+         - `CONTRASTS_WITH`: winner-take-all lateral inhibition suppresses colliding homonyms
+           in disjoint chapters (`Magic Missile` cools `Missile Discharge`).
+         - `OVERRIDES` / `INHIBITS`: suppresses RAW rules replaced by active World House Rules
+           or negated by an active counter-rule.
+  4. Packs the hottest contiguous block clusters (sorted in natural reading order per page)
      cleanly within the 5-page Rules budget — eliminating unrelated column noise!
 """
 
@@ -47,6 +56,7 @@ def retrieve_hot_chunks(
     level_targets: Optional[list[int]] = None,
     prefer_tables: bool = False,
     prior_heat: Optional[dict[str, float]] = None,
+    active_overrides: Optional[list[str]] = None,
     turn_decay: float = 0.42,
     diffuse_decay: float = 0.52,
     max_hot_blocks: int = 18,
@@ -150,8 +160,19 @@ def retrieve_hot_chunks(
                 }
                 _inject_rag(blk["id"], blk["score"] * wt, blk)
 
-    # 3. SQLite 5W+1H GraphRAG Intersection + Stage-0 Structural Corridor + 1-Hop Heat Diffusion!
-    graph_stats = {"corridor_blocks": 0, "who_boosted": 0, "who_cooled": 0, "level_boosted": 0, "level_cooled": 0, "diffused_blocks": 0}
+    # 3. SQLite 5W+1H GraphRAG Intersection + Stage-0 Structural Corridor + 2-Pass Signed Mexican-Hat!
+    graph_stats: dict[str, Any] = {
+        "corridor_blocks": 0,
+        "who_boosted": 0,
+        "who_cooled": 0,
+        "level_boosted": 0,
+        "level_cooled": 0,
+        "diffused_blocks": 0,
+        "learned_inhibited_siblings": [],
+        "sibling_cooled": 0,
+        "homonym_inhibited": 0,
+        "override_inhibited": 0,
+    }
     if hasattr(kb, "_connect"):
         try:
             with kb._connect() as conn:
@@ -260,40 +281,7 @@ def retrieve_hot_chunks(
                             _inject(nid, 0.45, "5w1h:HOW_level_match")
                             graph_stats["level_boosted"] += 1
 
-                # Cool active candidates that carry conflicting rival `WHO` or wrong `HOW:level` edges
-                # (also checks cached node breadcrumb/title for excluded WHO tokens cleanly!)
-                active_ids = list(heat.keys())
-                if active_ids and (excl_slugs or lvl_set):
-                    excl_words = [w.replace("_", " ") for w in excl_slugs] + [w.replace("_", "-") for w in excl_slugs]
-                    who_words = [w.replace("_", " ") for w in who_slugs] + [w.replace("_", "-") for w in who_slugs]
-                    for i in range(0, len(active_ids), 400):
-                        batch = active_ids[i : i + 400]
-                        ph_a = ",".join("?" for _ in batch)
-                        e_by_src: dict[str, list[tuple[str, str]]] = {}
-                        for er in conn.execute(
-                            f"SELECT source, target, rel_type FROM edges WHERE source IN ({ph_a}) AND rel_type IN ('WHO', 'HOW')",
-                            batch,
-                        ).fetchall():
-                            e_by_src.setdefault(er["source"], []).append((er["rel_type"], er["target"]))
-                        bc_rows = {
-                            r["id"]: f"{r['title'] or ''} {r['breadcrumb_json'] or ''}".lower()
-                            for r in conn.execute(f"SELECT id, title, breadcrumb_json FROM nodes WHERE id IN ({ph_a})", batch).fetchall()
-                        }
-                        for nid in batch:
-                            elist = e_by_src.get(nid, [])
-                            n_whos = {t.split(":", 1)[1] for rt, t in elist if rt == "WHO" and ":" in t}
-                            n_lvls = {int(t.split(":")[-1]) for rt, t in elist if rt == "HOW" and t.startswith("how:level:") and t.split(":")[-1].isdigit()}
-                            bc_txt = bc_rows.get(nid, "")
-                            rival_by_edge = bool(excl_slugs and (n_whos & excl_slugs) and not (n_whos & who_slugs))
-                            rival_by_hdr = bool(excl_words and any(ew in bc_txt for ew in excl_words) and not any(ww in bc_txt for ww in who_words))
-                            if rival_by_edge or rival_by_hdr:
-                                _inject(nid, -0.85, "5w1h:WHO_rival_cool")
-                                graph_stats["who_cooled"] += 1
-                            if lvl_set and n_lvls and not (n_lvls & lvl_set):
-                                _inject(nid, -0.55, "5w1h:HOW_wrong_level_cool")
-                                graph_stats["level_cooled"] += 1
-
-                # 3c. 1-Hop Spreading Activation Across Structural Edges (`NEXT_ON_PAGE`, `RELATES_TO`, `SEE_ALSO`)
+                # 3c. Pass 1 Excitatory Diffusion: 1-Hop Spreading Activation Across Structural Edges
                 #     Lets headers, captions, and footnotes catch heat from hot tables/rules while cold columns stay 0!
                 top_seeds = sorted(
                     ((h, nid) for nid, h in heat.items() if h >= 0.75),
@@ -321,6 +309,160 @@ def retrieve_hot_chunks(
                             if d_h >= 0.30:
                                 _inject(u, d_h, f"diffuse:{rtype}")
                                 graph_stats["diffused_blocks"] += 1
+
+                # ======================================================================
+                # 3d. Pass 2 Signed Lateral Inhibition ("Mexican-Hat", ADR-015)
+                #     100% learned from SQLite sparse tension edges — ZERO hardcoded domain lists!
+                # ======================================================================
+
+                # 2A. Learned Concept Sibling Inhibition (`DISJOINT_SIBLING` for WHO & HOW:level)
+                learned_who_sibs: set[str] = set()
+                if who_slugs:
+                    who_src = [f"who:{w}" for w in who_slugs]
+                    ph_ws = ",".join("?" for _ in who_src)
+                    for er in conn.execute(
+                        f"SELECT target FROM edges WHERE rel_type = 'DISJOINT_SIBLING' AND source IN ({ph_ws})",
+                        who_src,
+                    ).fetchall():
+                        tgt = str(er["target"] or "")
+                        if tgt.startswith("who:"):
+                            sib_slug = tgt.split(":", 1)[1]
+                            # Multi-target exemption: never inhibit a sibling that is ALSO actively requested!
+                            if sib_slug and sib_slug not in who_slugs:
+                                learned_who_sibs.add(sib_slug)
+
+                inhibited_who_slugs = learned_who_sibs | (excl_slugs - who_slugs)
+                graph_stats["learned_inhibited_siblings"] = sorted(learned_who_sibs)[:12]
+
+                inhibited_lvl_nums: set[int] = set()
+                if lvl_set:
+                    lvl_src = [f"how:level:{lv}" for lv in lvl_set]
+                    ph_ls = ",".join("?" for _ in lvl_src)
+                    for er in conn.execute(
+                        f"SELECT target FROM edges WHERE rel_type = 'DISJOINT_SIBLING' AND source IN ({ph_ls})",
+                        lvl_src,
+                    ).fetchall():
+                        tgt = str(er["target"] or "")
+                        if tgt.startswith("how:level:") and tgt.split(":")[-1].isdigit():
+                            lv_num = int(tgt.split(":")[-1])
+                            if lv_num not in lvl_set:
+                                inhibited_lvl_nums.add(lv_num)
+
+                active_ids = [nid for nid, hv in heat.items() if hv > 0.0]
+                if active_ids and (inhibited_who_slugs or lvl_set):
+                    inhibit_words = sorted({
+                        tok
+                        for w in inhibited_who_slugs
+                        for tok in (w.replace("_", " "), w.replace("_", "-"))
+                        if len(tok) >= 3
+                    })
+                    who_words = sorted({
+                        tok
+                        for w in who_slugs
+                        for tok in (w.replace("_", " "), w.replace("_", "-"))
+                        if len(tok) >= 3
+                    })
+                    for i in range(0, len(active_ids), 400):
+                        batch = active_ids[i : i + 400]
+                        ph_a = ",".join("?" for _ in batch)
+                        e_by_src: dict[str, list[tuple[str, str]]] = {}
+                        for er in conn.execute(
+                            f"SELECT source, target, rel_type FROM edges WHERE source IN ({ph_a}) AND rel_type IN ('WHO', 'HOW')",
+                            batch,
+                        ).fetchall():
+                            e_by_src.setdefault(er["source"], []).append((er["rel_type"], er["target"]))
+                        bc_rows = {
+                            r["id"]: f"{r['title'] or ''} {r['breadcrumb_json'] or ''}".lower()
+                            for r in conn.execute(f"SELECT id, title, breadcrumb_json FROM nodes WHERE id IN ({ph_a})", batch).fetchall()
+                        }
+                        for nid in batch:
+                            elist = e_by_src.get(nid, [])
+                            n_whos = {t.split(":", 1)[1] for rt, t in elist if rt == "WHO" and ":" in t}
+                            n_lvls = {
+                                int(t.split(":")[-1])
+                                for rt, t in elist
+                                if rt == "HOW" and t.startswith("how:level:") and t.split(":")[-1].isdigit()
+                            }
+                            bc_txt = bc_rows.get(nid, "")
+                            rival_by_edge = bool(
+                                inhibited_who_slugs
+                                and (n_whos & inhibited_who_slugs)
+                                and not (n_whos & who_slugs)
+                            )
+                            rival_by_hdr = bool(
+                                inhibit_words
+                                and not (n_whos & who_slugs)
+                                and any(re.search(rf"\b{re.escape(iw)}\b", bc_txt) for iw in inhibit_words)
+                                and not any(re.search(rf"\b{re.escape(ww)}\b", bc_txt) for ww in who_words)
+                            )
+                            if rival_by_edge or rival_by_hdr:
+                                _inject(nid, -0.85, "inhibit:DISJOINT_SIBLING_WHO")
+                                graph_stats["sibling_cooled"] += 1
+                                graph_stats["who_cooled"] += 1
+                            wrong_lvl = bool(
+                                lvl_set
+                                and n_lvls
+                                and not (n_lvls & lvl_set)
+                                and (not inhibited_lvl_nums or bool(n_lvls & inhibited_lvl_nums))
+                            )
+                            if wrong_lvl:
+                                _inject(nid, -0.55, "inhibit:DISJOINT_SIBLING_LEVEL")
+                                graph_stats["level_cooled"] += 1
+
+                # 2B. Winner-Take-All Homonym Lateral Inhibition (`CONTRASTS_WITH`)
+                #     Strong winning hot nodes suppress colliding homonyms in disjoint chapters;
+                #     equal-heat candidates (e.g. "Compare X vs Y") do NOT mutually suppress!
+                top_winners = sorted(
+                    ((h, nid) for nid, h in heat.items() if h >= 0.70),
+                    reverse=True,
+                )[:12]
+                if top_winners:
+                    win_ids = [nid for _, nid in top_winners]
+                    ph_win = ",".join("?" for _ in win_ids)
+                    homonym_penalties: dict[str, float] = {}
+                    for er in conn.execute(
+                        f"SELECT source, target FROM edges WHERE rel_type = 'CONTRASTS_WITH' AND source IN ({ph_win})",
+                        win_ids,
+                    ).fetchall():
+                        u, v = er["source"], er["target"]
+                        hu = heat.get(u, 0.0)
+                        hv = heat.get(v, 0.0)
+                        # Strict winner-take-all asymmetry: only stronger winner suppresses weaker homonym!
+                        if hv > 0.0 and hu > hv + 0.08:
+                            pen = round(min(1.15, 0.35 + 0.50 * (hu - hv)), 3)
+                            if pen > homonym_penalties.get(v, 0.0):
+                                homonym_penalties[v] = pen
+                    for loser_id, pen in homonym_penalties.items():
+                        _inject(loser_id, -pen, "inhibit:CONTRASTS_WITH")
+                        graph_stats["homonym_inhibited"] += 1
+
+                # 2C. Explicit Override / House-Rule Suppression (`OVERRIDES`, `INHIBITS`)
+                explicit_ovr = {str(x).strip() for x in (active_overrides or []) if str(x).strip()}
+                warm_ovr_sources = {nid for nid, h in heat.items() if h >= 0.55}
+                ovr_sources = sorted(explicit_ovr | warm_ovr_sources)
+                if ovr_sources:
+                    suppressed_targets: dict[str, tuple[str, str, float]] = {}
+                    for i in range(0, len(ovr_sources), 300):
+                        batch = ovr_sources[i : i + 300]
+                        ph_o = ",".join("?" for _ in batch)
+                        for er in conn.execute(
+                            f"SELECT source, target, rel_type FROM edges "
+                            f"WHERE rel_type IN ('OVERRIDES', 'INHIBITS') AND source IN ({ph_o})",
+                            batch,
+                        ).fetchall():
+                            u, v, rt = er["source"], er["target"], er["rel_type"]
+                            hv = heat.get(v, 0.0)
+                            if hv <= 0.0:
+                                continue
+                            if u in explicit_ovr or heat.get(u, 0.0) >= hv:
+                                if v not in suppressed_targets:
+                                    suppressed_targets[v] = (u, rt, hv)
+                    for target_id, (src_id, rt, old_hv) in suppressed_targets.items():
+                        _inject(target_id, -1.25, f"inhibit:{rt}")
+                        graph_stats["override_inhibited"] += 1
+                        # If an active World House Rule suppressed a warm RAW rule, elevate the House Rule itself!
+                        if src_id in explicit_ovr and heat.get(src_id, 0.0) < old_hv + 0.25:
+                            _inject(src_id, max(1.10, old_hv + 0.25) - heat.get(src_id, 0.0), f"active:{rt}")
 
                 # 3d. Hydrate full metadata for top hot blocks missing from `node_cache`
                 top_ranked_ids = [

@@ -1134,6 +1134,7 @@ def run_rules_chat_turn(
     character_text: str = "",
     history_summary: str = "",
     prior_heat: Optional[dict[str, float]] = None,
+    active_overrides: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
     Executes one smart grounded multi-shot chat turn under the strict 10-page context budget:
@@ -1239,7 +1240,8 @@ def run_rules_chat_turn(
         heat_packed_blocks: list[dict[str, Any]] = []
         heat_md = ""
         if use_heat_engine:
-            who_tgts = [intent_info["effective_class"]] if intent_info.get("effective_class") else []
+            mentioned = list(intent_info.get("mentioned_classes") or [])
+            who_tgts = mentioned if mentioned else ([intent_info["effective_class"]] if intent_info.get("effective_class") else [])
             heat_res = retrieve_hot_chunks(
                 sub_queries=sub_queries_used,
                 kb=kb,
@@ -1250,6 +1252,7 @@ def run_rules_chat_turn(
                 level_targets=intent_info.get("target_spell_levels") or [],
                 prefer_tables=bool(intent_info.get("wants_list")),
                 prior_heat=prior_heat,
+                active_overrides=active_overrides,
                 max_hot_blocks=18,
             )
             hot_blocks = heat_res["hot_blocks"]

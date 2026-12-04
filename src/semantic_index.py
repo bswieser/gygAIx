@@ -20,7 +20,7 @@ import networkx as nx
 import numpy as np
 
 from src.book_cursor import OllamaClient, extract_inline_subtopic, get_effective_page_blocks
-from src.factoid_graph import extract_factoid_5w1h_edges
+from src.factoid_graph import extract_factoid_5w1h_edges, extract_inhibitory_tension_edges
 from src.table_intent import classify_table_intent
 
 METANYMS_PATH = Path(__file__).parent / "metanyms.json"
@@ -494,6 +494,7 @@ def build_semantic_chunks(
 
     # Emit CROSS_BOOK_REF, Index Topics, and Content-Agnostic Typed 5W+1H Factoid Edges (ADR-012)
     page_topics_map = (book_map or {}).get("page_topics") or {}
+    factoid_5w1h_edges: list[dict[str, str]] = []
     for n in nodes:
         for cb_target in _extract_cross_book_refs(n["content_markdown"], book_id):
             edges.append({"source": n["id"], "target": cb_target, "type": "CROSS_BOOK_REF"})
@@ -502,7 +503,9 @@ def build_semantic_chunks(
         for th in n.get("themes") or []:
             edges.append({"source": n["id"], "target": f"theme:{th}", "type": "HAS_THEME"})
         # ADR-012: Low-degree typed 5W+1H factoid edges (WHO/WHAT/WHERE/WHEN/WHY/HOW)
-        edges.extend(extract_factoid_5w1h_edges(n))
+        f_edges = extract_factoid_5w1h_edges(n)
+        factoid_5w1h_edges.extend(f_edges)
+        edges.extend(f_edges)
         # Link chunk to authentic back-of-book Index topics mapped to its printed page(s)
         seen_topics: set[str] = set()
         for pg in n.get("pages") or []:
@@ -511,6 +514,9 @@ def build_semantic_chunks(
                 if slug and slug not in seen_topics:
                     seen_topics.add(slug)
                     edges.append({"source": n["id"], "target": f"topic:{slug}", "type": "INDEXED_UNDER"})
+
+    # ADR-015: Sparse Inhibitory / Tension Edges (`DISJOINT_SIBLING` cliques + `CONTRASTS_WITH` homonym disambiguators)
+    edges.extend(extract_inhibitory_tension_edges(nodes, factoid_5w1h_edges, book_map=book_map))
 
     # Emit SEE_ALSO edges discovered from back-of-book Index
     if book_map:
@@ -1462,6 +1468,20 @@ class RulesKnowledgeBase:
                 "related_notes": related_notes[:8],
                 "printed_to_pdf": printed_to_pdf,
             }
+
+    def add_inhibitory_edge(self, source_id: str, target_id: str, rel_type: str = "OVERRIDES") -> None:
+        """
+        Registers an explicit sparse inhibitory / tension edge (`OVERRIDES`, `INHIBITS`,
+        `DISJOINT_SIBLING`, or `CONTRASTS_WITH`) into SQLite `edges` (ADR-015).
+        Used for World House Rules overriding RAW rules, mechanical immunities, and errata.
+        """
+        if rel_type not in ("OVERRIDES", "INHIBITS", "DISJOINT_SIBLING", "CONTRASTS_WITH"):
+            raise ValueError(f"Unsupported inhibitory rel_type: {rel_type}")
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO edges (source, target, rel_type) VALUES (?, ?, ?)",
+                (source_id, target_id, rel_type),
+            )
 
     def get_node_detail(self, node_id: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:

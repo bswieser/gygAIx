@@ -632,6 +632,29 @@ function renderSourcesDrawer(resp) {
     `;
   }
 
+  // 1b. Signed Heat & Lateral Inhibition Telemetry (ADR-015 Mexican-Hat)
+  const g5 = resp?.graph_5w1h_stats || null;
+  if (g5 && Object.keys(g5).length) {
+    const sibList = (g5.learned_inhibited_siblings || []).slice(0, 6);
+    const sibTags = sibList.length
+      ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;align-items:center;"><span style="color:var(--muted);font-size:10px;">Learned Siblings Inhibited:</span>${sibList.map(s => `<span class="meta-tag" style="border-color:#ef4444;color:#fca5a5;">-${esc(s)}</span>`).join("")}</div>`
+      : "";
+    html += `
+      <div class="pyr-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+          <strong style="color:#fda4af;">Signed Heat &amp; Lateral Inhibition (ADR-015)</strong>
+          <span class="meta-tag tier1">Mexican-Hat</span>
+        </div>
+        <div style="font-size:11px;color:#cbd5e1;line-height:1.45;">
+          <span style="color:#86efac;">Excitatory:</span> +${Number(g5.who_boosted || 0)} WHO, +${Number(g5.level_boosted || 0)} Level, +${Number(g5.diffused_blocks || 0)} diffused
+          &nbsp;|&nbsp;
+          <span style="color:#fca5a5;">Inhibitory:</span> -${Number(g5.sibling_cooled || 0)} siblings, -${Number(g5.level_cooled || 0)} wrong-lvl, -${Number(g5.homonym_inhibited || 0)} homonyms, -${Number(g5.override_inhibited || 0)} overrides
+        </div>
+        ${sibTags}
+      </div>
+    `;
+  }
+
   // 2. Top-Down Pyramid Path (Book -> Chapter -> Section -> Block) + TOC/Index/Table-List Fast-Path
   if (pyr && (pyr.book_map_hits?.length || pyr.books?.length || pyr.chapters?.length || pyr.sections?.length || pyr.focused_blocks?.length)) {
     html += `<div class="pyr-card"><strong style="color:#7dd3fc;">Top-Down Drill-Down (TOC/Index &rarr; Book &rarr; Chapter &rarr; Page &rarr; Block)</strong>`;

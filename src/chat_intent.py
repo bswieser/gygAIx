@@ -103,14 +103,12 @@ _ORDINAL_FORMS: dict[int, tuple[str, str]] = {
     9: ("9th", "ninth"),
 }
 
-_RIVAL_SPELLCASTER_GROUPS: dict[str, list[str]] = {
-    "cleric": ["magic-user", "magic user", "wizard", "illusionist", "druid", "paladin", "ranger"],
-    "druid": ["magic-user", "magic user", "wizard", "illusionist", "paladin", "ranger"],
-    "magic-user": ["cleric", "druid", "illusionist", "paladin", "ranger"],
-    "illusionist": ["cleric", "druid", "magic-user", "magic user", "paladin", "ranger"],
-    "paladin": ["magic-user", "magic user", "wizard", "illusionist", "druid", "ranger"],
-    "ranger": ["cleric", "illusionist", "paladin"],
-}
+# Explicit user negations only (e.g., "not druid", "excluding wizard", "without cleric").
+# Rival sibling exclusions are learned dynamically per book via SQLite `DISJOINT_SIBLING` edges (ADR-015)!
+_EXPLICIT_NEGATION_RE = re.compile(
+    r"\b(?:not|no|excluding|exclude|except|without)\s+(?:a\s+|an\s+|the\s+)?([a-z][a-z\-]{2,24})\b",
+    re.I,
+)
 
 _CHAR_AVAILABLE_RE = re.compile(
     r"\b("
@@ -356,18 +354,20 @@ def analyze_chat_intent(
     elif mode == "character_available" and char_info.get("max_spell_level"):
         target_spell_levels = list(range(1, int(char_info["max_spell_level"]) + 1))
 
-    # Rival classes explicitly NOT requested by the user (prevents Wizard/Druid spells leaking into Cleric queries!)
+    # Mentioned classes & explicit user negations only (rival siblings are learned dynamically
+    # from the book's own `DISJOINT_SIBLING` inhibitory graph — ADR-015, zero hardcoded lists!)
     mentioned_classes = {
         _CLASS_CANONICAL.get(m.group(1).lower(), "")
         for m in _ALL_CLASSES_RE.finditer(raw_q)
     }
     mentioned_classes.discard("")
     excluded_classes: list[str] = []
-    if effective_class in _RIVAL_SPELLCASTER_GROUPS and len(mentioned_classes) <= 1:
-        excluded_classes = [
-            rc for rc in _RIVAL_SPELLCASTER_GROUPS[effective_class]
-            if rc not in mentioned_classes and rc != effective_class
-        ]
+    for nm in _EXPLICIT_NEGATION_RE.finditer(raw_q):
+        tok = nm.group(1).strip().lower()
+        canon = _CLASS_CANONICAL.get(tok, tok)
+        if canon and canon != effective_class and canon not in excluded_classes:
+            excluded_classes.append(canon)
+            mentioned_classes.discard(canon)
 
     # Output format control: concise list vs. full verbatim drill-down!
     wants_details = bool(_DETAIL_EXPLICIT_RE.search(norm_q)) or mode == "specific_drilldown"
@@ -517,6 +517,7 @@ def analyze_chat_intent(
         "spell_level": spell_level,
         "target_spell_levels": target_spell_levels,
         "effective_class": effective_class,
+        "mentioned_classes": sorted(mentioned_classes),
         "excluded_classes": excluded_classes,
         "wants_list": wants_list,
         "wants_details": wants_details,

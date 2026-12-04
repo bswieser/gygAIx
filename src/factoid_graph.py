@@ -14,7 +14,7 @@ with ZERO hardcoded book titles, spell names, or domain-specific regexes.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Optional
 
 # Generic English ordinal/level patterns (book-agnostic: works for levels, tiers, chapters, stages, ranks)
 _WORD_TO_NUM = {
@@ -175,3 +175,192 @@ def extract_factoid_5w1h_edges(node: dict[str, Any]) -> list[dict[str, str]]:
                 _emit("WHAT", f"what:{osl}")
 
     return edges
+
+
+# ======================================================================
+# ADR-015: Sparse Inhibitory / Tension Graph Edge Extractor (Book-Agnostic)
+# ======================================================================
+_GENERIC_SIBLING_STOP = {
+    "table", "tables", "chart", "charts", "note", "notes", "introduction", "preface",
+    "foreword", "afterword", "glossary", "index", "appendix", "general", "summary",
+    "overview", "example", "examples", "explanation", "description", "miscellaneous",
+    "other", "special", "standard", "optional", "rules", "mechanics", "section",
+    "character", "characters", "magic", "magical", "ability", "abilities",
+}
+
+_HOMONYM_STOP_WORDS = {
+    "table", "tables", "chart", "charts", "level", "levels", "spell", "spells",
+    "class", "classes", "rules", "notes", "chapter", "section", "index", "glossary",
+    "general", "system", "character", "characters", "description", "explanation",
+    "effect", "effects", "magic", "magical", "ability", "abilities", "power", "powers",
+    "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+    "minor", "major", "greater", "lesser", "normal", "standard", "special", "bonus",
+    "value", "values", "point", "points", "score", "scores", "check", "checks",
+    "action", "actions", "attack", "attacks", "damage", "range", "duration", "round",
+    "rounds", "combat", "monster", "monsters", "creature", "creatures", "player", "players",
+}
+
+
+def _body_token_set(text: str) -> set[str]:
+    return {
+        t for t in re.findall(r"[a-z]{4,}", (text or "").lower()[:1200])
+        if t not in _HOMONYM_STOP_WORDS
+    }
+
+
+def extract_inhibitory_tension_edges(
+    nodes: list[dict[str, Any]],
+    factoid_edges: list[dict[str, str]],
+    book_map: Optional[dict[str, Any]] = None,
+    *,
+    max_contrasts_per_node: int = 3,
+) -> list[dict[str, str]]:
+    """
+    Computes sparse, 100% content-agnostic inhibitory/tension edges (ADR-015):
+      1. `DISJOINT_SIBLING` (Concept-level lateral inhibition cliques):
+         - Learned automatically from TOC sibling subsections (`book_map["chapters"]`),
+         - Learned from shared parent breadcrumb/header partitions (`PARENT (SIBLING_A)` vs `PARENT (SIBLING_B)`),
+         - Learned across distinct `how:level:N` partitions present in the book.
+      2. `CONTRASTS_WITH` (Node-level homonym disambiguation inhibitors):
+         - Links nodes in disjoint top-level TOC territories that share a distinctive collision noun
+           (e.g., `missile`, `charge`, `shield`) while having low body-text Jaccard overlap (< 0.14).
+         - Strictly capped (`max_contrasts_per_node`) so edges stay sparse (never O(N^2)!).
+    """
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _emit_sym(u: str, v: str, rel: str) -> None:
+        if not u or not v or u == v:
+            return
+        for a, b in ((u, v), (v, u)):
+            k = (a, b, rel)
+            if k not in seen:
+                seen.add(k)
+                out.append({"source": a, "target": b, "type": rel})
+
+    def _emit_clique(items: list[str], rel: str = "DISJOINT_SIBLING") -> None:
+        uniq = sorted(set(items))
+        if len(uniq) < 2 or len(uniq) > 18:
+            return
+        for i in range(len(uniq)):
+            for j in range(i + 1, len(uniq)):
+                _emit_sym(uniq[i], uniq[j], rel)
+
+    # 1A. Sibling cliques learned from Front TOC (`book_map["chapters"] -> subsections`)
+    for ch in (book_map or {}).get("chapters") or []:
+        subs = ch.get("subsections") or []
+        if not (2 <= len(subs) <= 18):
+            continue
+        sib_concepts: list[str] = []
+        for s in subs:
+            st = str(s.get("title") or "").strip(" *#:-")
+            words = re.findall(r"[A-Za-z][A-Za-z\-']*", st)
+            # Only concise entity/category sibling labels (1-2 words, e.g. "Cleric", "Magic-User", "Terran")
+            if not (1 <= len(words) <= 2):
+                continue
+            sl = _singular_token(_slug(st))
+            if sl and len(sl) >= 3 and sl not in _GENERIC_SIBLING_STOP and not _LEVEL_PAT_RE.search(st):
+                sib_concepts.append(f"who:{sl}")
+        _emit_clique(sib_concepts, "DISJOINT_SIBLING")
+
+    # 1B. Sibling cliques learned from shared parent headers (`PARENT (CHILD_A)` vs `PARENT (CHILD_B)`)
+    parent_to_whos: dict[str, set[str]] = {}
+    for n in nodes:
+        if n.get("node_type") in ("book_summary", "chapter_summary", "section_summary", "glossary_term"):
+            continue
+        for seg in list(n.get("breadcrumb") or []) + [str(n.get("title") or "")]:
+            seg_c = seg.strip(" *#:")
+            if not seg_c:
+                continue
+            pms = list(_PAREN_SUBJECT_RE.finditer(seg_c))
+            if pms:
+                parent_base = _slug(_PAREN_SUBJECT_RE.sub("", seg_c).strip(" *#:-"))
+                if parent_base and len(parent_base) >= 4 and parent_base not in _GENERIC_SIBLING_STOP:
+                    for pm in pms:
+                        inner = pm.group(1).strip()
+                        if _LEVEL_PAT_RE.search(inner):
+                            continue
+                        sl = _singular_token(_slug(inner))
+                        if sl and len(sl) >= 3 and sl not in _GENERIC_SIBLING_STOP:
+                            parent_to_whos.setdefault(parent_base, set()).add(f"who:{sl}")
+            # Also capture leading-subject pattern `<SUBJECT> <CATEGORY>` (e.g., "CLERIC SPELLS", "MAGIC-USER SPELLS")
+            m_lead = _LEADING_SUBJECT_RE.match(seg_c)
+            if m_lead:
+                subj = _singular_token(_slug(m_lead.group(1)))
+                tail_word = _slug(seg_c[m_lead.end(1) :].strip().split()[0]) if seg_c[m_lead.end(1) :].strip() else ""
+                if subj and len(subj) >= 3 and subj not in _GENERIC_SIBLING_STOP and tail_word:
+                    parent_to_whos.setdefault(f"lead_{tail_word}", set()).add(f"who:{subj}")
+
+    for _parent, children in parent_to_whos.items():
+        _emit_clique(list(children), "DISJOINT_SIBLING")
+
+    # 1C. Ordinal level sibling clique across all `how:level:N` concepts present in this book
+    levels_present = sorted({
+        e["target"]
+        for e in factoid_edges
+        if e.get("type") == "HOW" and str(e.get("target") or "").startswith("how:level:")
+    })
+    _emit_clique(levels_present, "DISJOINT_SIBLING")
+
+    # 2. Sparse Homonym Disambiguators (`CONTRASTS_WITH`) across disjoint top-level chapters
+    #    Only links nodes that share a distinctive collision word in their title yet live in different
+    #    chapters/pages with low body-text Jaccard similarity (< 0.14).
+    token_to_nodes: dict[str, list[dict[str, Any]]] = {}
+    node_meta: dict[str, tuple[str, set[int], set[str]]] = {}
+    for n in nodes:
+        if n.get("node_type") not in ("rule", "table"):
+            continue
+        title = str(n.get("title") or "").strip()
+        if not title or len(title) > 72:
+            continue
+        # Never treat parenthetical cross-references `(See also ...)` / `(Cf. ...)` as homonym contrasts!
+        tl_low = title.lower()
+        if tl_low.startswith("(") or "see also" in tl_low or re.search(r"\bcf\.\s", tl_low):
+            continue
+        bc0 = _slug((n.get("breadcrumb") or [""])[0])
+        pages_s = set(int(p) for p in (n.get("pages") or []) if isinstance(p, int))
+        body_toks = _body_token_set(n.get("content_markdown") or "")
+        if len(body_toks) < 4:
+            continue
+        node_meta[n["id"]] = (bc0, pages_s, body_toks)
+        title_toks = {
+            _singular_token(t)
+            for t in re.findall(r"[a-z]{5,}", title.lower())
+            if t not in _HOMONYM_STOP_WORDS and _singular_token(t) not in _HOMONYM_STOP_WORDS
+        }
+        for tok in title_toks:
+            token_to_nodes.setdefault(tok, []).append(n)
+
+    contrast_deg: dict[str, int] = {}
+    for _tok, nlist in token_to_nodes.items():
+        if not (2 <= len(nlist) <= 12):
+            continue
+        for i in range(len(nlist)):
+            u = nlist[i]
+            uid = u["id"]
+            if contrast_deg.get(uid, 0) >= max_contrasts_per_node:
+                continue
+            u_bc, u_pages, u_toks = node_meta[uid]
+            for j in range(i + 1, len(nlist)):
+                v = nlist[j]
+                vid = v["id"]
+                if contrast_deg.get(vid, 0) >= max_contrasts_per_node:
+                    continue
+                v_bc, v_pages, v_toks = node_meta[vid]
+                # Must live in disjoint top-level territories AND non-overlapping pages
+                if not u_bc or not v_bc or u_bc == v_bc:
+                    continue
+                if u_pages and v_pages and (u_pages & v_pages):
+                    continue
+                # Low contextual Jaccard confirms homonym collision (different domain, same surface noun!)
+                union_sz = len(u_toks | v_toks)
+                jacc = (len(u_toks & v_toks) / float(union_sz)) if union_sz else 1.0
+                if jacc < 0.14:
+                    _emit_sym(uid, vid, "CONTRASTS_WITH")
+                    contrast_deg[uid] = contrast_deg.get(uid, 0) + 1
+                    contrast_deg[vid] = contrast_deg.get(vid, 0) + 1
+                    if contrast_deg[uid] >= max_contrasts_per_node:
+                        break
+
+    return out
+
