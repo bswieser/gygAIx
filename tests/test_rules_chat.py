@@ -135,7 +135,16 @@ class TestChatIntentAndPyramid(unittest.TestCase):
         r_spec = analyze_chat_intent("Tell me about Cure Serious Wounds", character_text=char_txt, llm_client=stub)
         self.assertEqual(r_spec["mode"], "specific_drilldown")
 
-        # Confirm ZERO LLM calls were needed for any of these 6 queries!
+        # 6. "for my level" phrasing + class exclusion + concise list flag
+        r_lvl = analyze_chat_intent("show me the cleric spells for my level", character_text="Aldric, Level 3 Cleric (WIS 16)", llm_client=stub)
+        self.assertEqual(r_lvl["mode"], "character_available")
+        self.assertEqual(r_lvl["effective_class"], "cleric")
+        self.assertEqual(r_lvl["target_spell_levels"], [1, 2])
+        self.assertTrue(r_lvl["wants_list"])
+        self.assertIn("magic-user", r_lvl["excluded_classes"])
+        self.assertIn("wizard", r_lvl["excluded_classes"])
+
+        # Confirm ZERO LLM calls were needed for any of these 7 queries!
         self.assertEqual(len(stub.calls), 0)
 
     def test_split_chapter_sections_inherits_pages_across_midpage_splits(self):

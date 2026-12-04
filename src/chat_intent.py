@@ -91,15 +91,42 @@ _CHAR_SHEET_ONLY_RE = re.compile(
     re.I,
 )
 
+_ORDINAL_FORMS: dict[int, tuple[str, str]] = {
+    1: ("1st", "first"),
+    2: ("2nd", "second"),
+    3: ("3rd", "third"),
+    4: ("4th", "fourth"),
+    5: ("5th", "fifth"),
+    6: ("6th", "sixth"),
+    7: ("7th", "seventh"),
+    8: ("8th", "eighth"),
+    9: ("9th", "ninth"),
+}
+
+_RIVAL_SPELLCASTER_GROUPS: dict[str, list[str]] = {
+    "cleric": ["magic-user", "magic user", "wizard", "illusionist", "druid", "paladin", "ranger"],
+    "druid": ["magic-user", "magic user", "wizard", "illusionist", "paladin", "ranger"],
+    "magic-user": ["cleric", "druid", "illusionist", "paladin", "ranger"],
+    "illusionist": ["cleric", "druid", "magic-user", "magic user", "paladin", "ranger"],
+    "paladin": ["magic-user", "magic user", "wizard", "illusionist", "druid", "ranger"],
+    "ranger": ["cleric", "illusionist", "paladin"],
+}
+
 _CHAR_AVAILABLE_RE = re.compile(
     r"\b("
     r"spells?\s+available(?:\s+to\s+me)?"
     r"|available\s+spells?"
+    r"|(?:cleric|druid|magic[\-\s]?user|illusionist|paladin|ranger)?\s*spells?\s+(?:for|at)\s+my\s+level"
+    r"|show\s+me\s+(?:the\s+|my\s+)?(?:cleric|druid|magic[\-\s]?user|illusionist|paladin|ranger)?\s*spells?\s+(?:for\s+my\s+level|at\s+my\s+level|available|i\s+can\s+(?:cast|prepare|memorize|learn))"
     r"|what(?:\s+level\s*\d+|\s+l\d+|\s+\d+(?:st|nd|rd|th)[\-\s]+level)?\s*(?:cleric|druid|magic[\-\s]?user|illusionist|paladin|ranger)?\s*spells?\s+(?:can\s+i|am\s+i\s+able\s+to|could\s+i|are\s+available)"
     r"|what\s+are\s+my(?:\s+level\s*\d+|\s+l\d+|\s+\d+(?:st|nd|rd|th)[\-\s]+level)?\s*(?:cleric|druid|magic[\-\s]?user|illusionist|paladin|ranger)?\s*spells?"
-    r"|show\s+me\s+(?:the\s+)?spells?\s+(?:available|i\s+can\s+(?:cast|prepare|memorize|learn))"
     r"|which\s+spells?\s+(?:can\s+i|are\s+available)"
     r")\b",
+    re.I,
+)
+
+_DETAIL_EXPLICIT_RE = re.compile(
+    r"\b(details?|full\s+description|explain|describe|how\s+does|casting\s+time|components?|duration|range|damage|saving\s+throw|verbatim)\b",
     re.I,
 )
 
@@ -317,20 +344,47 @@ def analyze_chat_intent(
         needs_books = True
         confidence = 0.86
 
-    # Build deterministic enriched search query (inject PC class/level/spell level when implicit!)
+    # Determine target spell levels & excluded rival classes for deterministic sifting!
+    target_spell_levels: list[int] = []
+    if spell_level is not None:
+        target_spell_levels = [spell_level]
+    elif mode == "character_available" and char_info.get("max_spell_level"):
+        target_spell_levels = list(range(1, int(char_info["max_spell_level"]) + 1))
+
+    # Rival classes explicitly NOT requested by the user (prevents Wizard/Druid spells leaking into Cleric queries!)
+    mentioned_classes = {
+        _CLASS_CANONICAL.get(m.group(1).lower(), "")
+        for m in _ALL_CLASSES_RE.finditer(raw_q)
+    }
+    mentioned_classes.discard("")
+    excluded_classes: list[str] = []
+    if effective_class in _RIVAL_SPELLCASTER_GROUPS and len(mentioned_classes) <= 1:
+        excluded_classes = [
+            rc for rc in _RIVAL_SPELLCASTER_GROUPS[effective_class]
+            if rc not in mentioned_classes and rc != effective_class
+        ]
+
+    # Output format control: concise list vs. full verbatim drill-down!
+    wants_details = bool(_DETAIL_EXPLICIT_RE.search(norm_q)) or mode == "specific_drilldown"
+    wants_list = (mode in ("general_overview", "character_available")) and not bool(_DETAIL_EXPLICIT_RE.search(norm_q))
+
+    # Build deterministic enriched search query (AD&D 1e ordinals + PC class/level — no duplicate words!)
     search_query = norm_q
     if mode in ("character_available", "compare_contrast", "general_overview") and "spell" in ql:
         add_bits: list[str] = []
         if effective_class and effective_class not in ql:
             add_bits.append(effective_class)
-        if spell_level is not None and f"level {spell_level}" not in ql:
-            add_bits.append(f"level {spell_level}")
-        elif spell_level is None and mode == "character_available" and char_info.get("max_spell_level"):
-            # Include castable spell levels for "show me the spells available to me"
+        if spell_level is not None:
+            ord_s, word_s = _ORDINAL_FORMS.get(spell_level, (f"{spell_level}th", str(spell_level)))
+            if f"level {spell_level}" not in ql:
+                add_bits.append(f"level {spell_level}")
+            add_bits.append(f"{ord_s} level {word_s} level")
+        elif mode == "character_available" and char_info.get("max_spell_level"):
             max_sl = int(char_info["max_spell_level"])
-            add_bits.append(f"spells level 1 to {max_sl} spell list table")
-        if "spell" in ql and "table" not in ql and mode in ("character_available", "general_overview"):
-            add_bits.append("spells table list")
+            ord_terms = " ".join(_ORDINAL_FORMS[lv][0] for lv in range(1, min(max_sl, 5) + 1) if lv in _ORDINAL_FORMS)
+            add_bits.append(f"level 1 to {max_sl} {ord_terms} usable")
+        if "table" not in ql and mode in ("character_available", "general_overview"):
+            add_bits.append("table list")
         if add_bits:
             search_query = f"{norm_q} {' '.join(add_bits)}".strip()
 
@@ -456,7 +510,11 @@ def analyze_chat_intent(
         "search_query": search_query,
         "normalized_query": norm_q,
         "spell_level": spell_level,
+        "target_spell_levels": target_spell_levels,
         "effective_class": effective_class,
+        "excluded_classes": excluded_classes,
+        "wants_list": wants_list,
+        "wants_details": wants_details,
         "compared_entities": compared_entities,
         "themes": themes,
         "categories": categories,

@@ -412,6 +412,211 @@ def lookup_book_map_fast_path(
 # ======================================================================
 # 3. Bidirectional Pyramid (`Book -> Chapter -> Section -> Page -> Block`) Hydration
 # ======================================================================
+_ORDINAL_TEXT_MAP: dict[int, tuple[str, str]] = {
+    1: ("1st", "first"),
+    2: ("2nd", "second"),
+    3: ("3rd", "third"),
+    4: ("4th", "fourth"),
+    5: ("5th", "fifth"),
+    6: ("6th", "sixth"),
+    7: ("7th", "seventh"),
+    8: ("8th", "eighth"),
+    9: ("9th", "ninth"),
+}
+
+
+def _probe_class_spell_nodes(
+    kb: Any,
+    effective_class: str,
+    target_spell_levels: list[int],
+    book_ids: Optional[list[str]] = None,
+) -> list[dict[str, Any]]:
+    """
+    Deterministic <2ms SQLite probe for authoritative class spell lists, spells-per-day tables,
+    ability bonus-spell tables, and target spell-level headings so exact PHB tables never get
+    drowned out by cosine hubness or cross-book summary stacking.
+    """
+    if not effective_class or not hasattr(kb, "_connect"):
+        return []
+    allowed = {b.strip().lower() for b in (book_ids or []) if b and b.strip()} or None
+    cls_low = effective_class.lower()
+    out: list[dict[str, Any]] = []
+    try:
+        with kb._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, book_id, node_type, title, pages_json, citation_json, content_markdown, structured_data_json "
+                "FROM nodes WHERE node_type IN ('table', 'rule') AND "
+                "(LOWER(title) LIKE ? OR LOWER(content_markdown) LIKE ?)",
+                (f"%{cls_low}%", f"%{cls_low}%"),
+            ).fetchall()
+    except Exception:
+        return []
+
+    target_ord_tokens: list[str] = []
+    for lv in target_spell_levels or []:
+        o_num, o_word = _ORDINAL_TEXT_MAP.get(lv, (f"{lv}th", str(lv)))
+        target_ord_tokens.extend([f"{o_num} level", f"{o_word} level", f"spell level {lv}"])
+
+    for r in rows:
+        bk = (r["book_id"] or "").lower()
+        if allowed and bk not in allowed:
+            continue
+        title = str(r["title"] or "")
+        t_low = title.lower()
+        md = str(r["content_markdown"] or "")
+        m_low = md.lower()
+
+        # Skip rival-class headings that happen to mention "(Clerics)" or "cleric" (Druid, Paladin, Assassin, Psionics)
+        if cls_low == "cleric" and any(k in t_low for k in ("druid", "paladin", "ranger", "assassin", "magic-user", "illusionist")):
+            continue
+        if cls_low == "cleric" and "psionic" in m_low[:200]:
+            continue
+
+        sc = 0.0
+        reason = ""
+        # 1. Exact Class Spells List Table (e.g. `**Clerics**` with `Bless | Augury | Animate Dead` or `Magic Missile`)
+        if r["node_type"] == "table" and cls_low in t_low and any(
+            k in m_low for k in ("bless", "cure light wounds", "magic missile", "burning hands", "entangle", "color spray")
+        ):
+            sc = 1.68
+            reason = "intent_probe:spell_list_table"
+        # 2. Spells Usable by Class and Level / Class Table I
+        elif r["node_type"] == "table" and ("spell level 1" in m_low or "spells usable" in m_low):
+            sc = 1.42
+            reason = "intent_probe:spells_per_day_table"
+        # 3. Wisdom Bonus Spells table for Clerics
+        elif cls_low == "cleric" and r["node_type"] == "table" and "wisdom" in t_low and "spell bonus" in m_low:
+            sc = 1.15
+            reason = "intent_probe:wisdom_bonus_table"
+        # 4. Exact target spell-level heading (e.g. `First Level Spells` / `1st Level` under Cleric)
+        elif target_ord_tokens and any(tok in t_low or tok in m_low[:160] for tok in target_ord_tokens):
+            if "spell" in t_low or "spell" in m_low[:200] or cls_low in t_low:
+                sc = 1.22
+                reason = "intent_probe:target_level_spells"
+
+        if sc <= 0.0:
+            continue
+        if bk == "ph":
+            sc += 0.15
+
+        try:
+            cit = json.loads(r["citation_json"] or "{}")
+            pr_pages = json.loads(r["pages_json"] or "[]")
+            sd = json.loads(r["structured_data_json"]) if r["structured_data_json"] else None
+        except Exception:
+            cit, pr_pages, sd = {}, [], None
+        pdf_pages: list[int] = []
+        if isinstance(cit.get("pdf_pages"), list):
+            pdf_pages.extend(int(p) for p in cit["pdf_pages"] if isinstance(p, int) and p > 0)
+        if isinstance(cit.get("pdf_page"), int) and cit["pdf_page"] > 0:
+            pdf_pages.append(int(cit["pdf_page"]))
+        if not pdf_pages:
+            pdf_pages = [int(p) for p in pr_pages if isinstance(p, int) and p > 0]
+        pdf_pages = sorted(set(pdf_pages))
+        if not pdf_pages:
+            continue
+
+        out.append({
+            "id": r["id"],
+            "book_id": bk,
+            "node_type": r["node_type"],
+            "title": title,
+            "score": round(sc, 4),
+            "printed_pages": pr_pages,
+            "pdf_pages": pdf_pages,
+            "structured_data": sd,
+            "content_markdown": md[:2600],
+            "probe_reason": reason,
+        })
+
+    out.sort(key=lambda x: (-x["score"], x["book_id"], x["pdf_pages"][0]))
+    return out[:8]
+
+
+def _sift_score_adjustment(
+    *,
+    book_id: str,
+    title_blob: str,
+    body_blob: str,
+    intent_info: Optional[dict[str, Any]],
+    explicit_book_filter: bool,
+) -> float:
+    """
+    Deterministic intent-driven sifting adjustment:
+      - Boosts exact class + exact spell level + PHB player spell lists.
+      - Strongly penalizes rival spellcaster classes (Wizard/Magic-User/Druid/Illusionist when asking Cleric)
+        and non-requested explicit spell levels (e.g., 7th Level when asking Level 1).
+    """
+    if not intent_info:
+        return 0.0
+    eff_cls = (intent_info.get("effective_class") or "").lower()
+    excl_cls = [c.lower() for c in (intent_info.get("excluded_classes") or [])]
+    target_lvs = list(intent_info.get("target_spell_levels") or [])
+    wants_list = bool(intent_info.get("wants_list"))
+    q_low = (intent_info.get("normalized_query") or "").lower()
+    is_spell_q = "spell" in q_low
+
+    if not is_spell_q and not eff_cls:
+        return 0.0
+
+    t_low = (title_blob or "").lower()
+    b_low = (body_blob or "").lower()[:1800]
+    adj = 0.0
+
+    # 1. Domain book priority: Players Handbook (`ph`) owns player spell lists & class tables
+    if not explicit_book_filter and is_spell_q and eff_cls:
+        if book_id.lower() == "ph":
+            adj += 0.28
+        elif book_id.lower() == "dmg" and wants_list:
+            adj -= 0.18
+
+    # 2. Class alignment vs. rival-class exclusion
+    if eff_cls:
+        has_eff_title = eff_cls in t_low
+        has_eff_body = eff_cls in b_low
+        has_rival_title = any(rc in t_low for rc in excl_cls)
+        has_rival_body_strong = sum(b_low.count(rc) for rc in excl_cls) >= 3
+
+        if has_eff_title and not has_rival_title:
+            adj += 0.35
+        elif has_eff_body and not has_rival_title:
+            adj += 0.15
+
+        if has_rival_title and not has_eff_title:
+            adj -= 0.85
+        elif has_rival_title and "druids (cleric" in t_low and eff_cls == "cleric":
+            # PHB titles Druid as "DRUIDS (Clerics)" — exclude when user asked for Cleric!
+            adj -= 0.80
+        elif has_rival_body_strong and not has_eff_title and b_low.count(eff_cls) == 0:
+            adj -= 0.65
+
+    # 3. Target spell-level alignment (boost requested level, penalize explicitly wrong levels!)
+    if target_lvs and is_spell_q:
+        target_hits = False
+        wrong_level_title = False
+        for lv in range(1, 10):
+            o_num, o_word = _ORDINAL_TEXT_MAP[lv]
+            pat_hit = (f"{o_num} level" in t_low or f"{o_word} level" in t_low or f"spell level {lv}" in t_low or f"({o_num} level)" in t_low)
+            body_hit = (f"{o_num} level" in b_low or f"{o_word} level" in b_low or f"spell level {lv}" in b_low)
+            if lv in target_lvs:
+                if pat_hit or body_hit:
+                    target_hits = True
+            else:
+                if pat_hit:
+                    wrong_level_title = True
+        if target_hits:
+            adj += 0.42
+        elif wrong_level_title:
+            adj -= 0.55
+
+    # 4. Compact spell-list / spells-per-day table bonus on list queries
+    if wants_list and is_spell_q:
+        if any(k in b_low for k in ("spells usable", "spell level 1", "1st level", "spell bonus")) and "|" in b_low:
+            adj += 0.35
+
+    return round(adj, 3)
+
+
 def gather_page_candidates(
     query: str,
     kb: Any,
@@ -422,6 +627,7 @@ def gather_page_candidates(
     categories: Optional[list[str]] = None,
     intent_mode: str = "specific_drilldown",
     compared_entities: Optional[list[str]] = None,
+    intent_info: Optional[dict[str, Any]] = None,
     max_candidates: int = 14,
     expand_seams: bool = True,
 ) -> dict[str, Any]:
@@ -429,10 +635,10 @@ def gather_page_candidates(
     Bidirectional Top-Down Pyramid + Bottom-Up Vector/Graph Page & Block Retriever:
       - Uses `kb.hierarchical_drill_down()` (`Book -> Chapter -> Section -> Page -> Block`) when available,
         and falls back cleanly to `kb.search_rules()` on lightweight stub KBs.
-      - For `compare_contrast` with explicit entities (e.g., `["Cure Serious Wounds", "Neutralize Poison"]`),
-        runs balanced per-entity drill-down so every compared item gets guaranteed verbatim representation!
-      - For `general_overview` / `character_available`, prioritizes complete Chapter/Section page spans.
-      - For `specific_drilldown`, elevates exact Level-0 Focused Blocks/Tables alongside canonical pages.
+      - Uses cross-book fair scoring (`max_hit + bounded_corroboration`) so summarized books never drown out
+        freshly-indexed books without summaries yet!
+      - Applies deterministic Intent-Driven Sifting (`effective_class`, `excluded_classes`, `target_spell_levels`)
+        so rival classes (Wizard/Druid) and wrong spell levels are pruned BEFORE sending context to `gemma4`.
     """
     target_books = [b.strip().lower() for b in (book_ids or []) if b and b.strip()]
     single_book = target_books[0] if len(target_books) == 1 else None
@@ -453,19 +659,23 @@ def gather_page_candidates(
             return
         key = (bid.lower(), int(pdf_p))
         cur = page_scores.get(key)
+        # Distinct signal family (prevents 6 overlapping L1/L2 edges from inflating one book over another!)
+        sig_family = reason.split("#")[0]
         if cur is None:
             page_scores[key] = {
                 "book_id": bid.lower(),
                 "pdf_page": int(pdf_p),
                 "score": float(score),
                 "max_hit": float(score),
+                "sig_families": {sig_family},
                 "reasons": [reason],
                 "titles": [title] if title else [],
                 "node_types": {node_type} if node_type else set(),
             }
         else:
-            cur["score"] += float(score) * 0.55
             cur["max_hit"] = max(cur["max_hit"], float(score))
+            cur["sig_families"].add(sig_family)
+            cur["score"] = cur["max_hit"] + 0.14 * min(3, max(0, len(cur["sig_families"]) - 1))
             if reason not in cur["reasons"]:
                 cur["reasons"].append(reason)
             if title and title not in cur["titles"]:
@@ -504,6 +714,21 @@ def gather_page_candidates(
         wt = 0.85 if src in ("table_list", "executable_table", "back_index") else 0.72
         for p in (bmh.get("pdf_pages") or [])[:6]:
             _add_page(bmh["book_id"], p, float(bmh["score"]) * wt, f"bookmap:{src}", bmh.get("title") or "", src)
+
+    # 0B. Deterministic <2ms Class-Spell Table & Level Probe (when user asks about a specific class's spells!)
+    seen_probe_ids: set[str] = set()
+    if intent_info and intent_info.get("effective_class") and "spell" in (intent_info.get("normalized_query") or "").lower():
+        probe_nodes = _probe_class_spell_nodes(
+            kb,
+            intent_info["effective_class"],
+            intent_info.get("target_spell_levels") or [],
+            book_ids=target_books or None,
+        )
+        for pn in probe_nodes:
+            seen_probe_ids.add(pn["id"])
+            focused_blocks.append(pn)
+            for p in pn["pdf_pages"][:2]:
+                _add_page(pn["book_id"], p, pn["score"], pn["probe_reason"], pn["title"], pn["node_type"])
 
     if hasattr(kb, "hierarchical_drill_down"):
         # Primary top-down pyramid traversal (`Book -> Chapter -> Section -> Page -> Block`)
@@ -545,7 +770,7 @@ def gather_page_candidates(
             for p in (sec.get("pdf_pages") or [])[:page_cap]:
                 _add_page(bid, p, sc, f"pyramid:L1_section#{rank + 1}", sec.get("title") or "", "section_summary")
 
-        seen_blk_ids: set[str] = set()
+        seen_blk_ids: set[str] = set(seen_probe_ids)
         for rank, blk in enumerate(blocks):
             bid = blk["book_id"]
             sc = float(blk.get("score") or 0.55) * blk_weight
@@ -653,6 +878,19 @@ def gather_page_candidates(
                 for p in _extract_pdf_pages(leaf)[:2]:
                     _add_page(bid, p, sc * 0.65, "pyramid_leaf", leaf.get("title") or "", leaf.get("node_type") or "")
 
+    # Apply deterministic Intent-Driven Sifting to focused_blocks (class & level alignment!)
+    if intent_info and focused_blocks:
+        for bl in focused_blocks:
+            adj = _sift_score_adjustment(
+                book_id=bl.get("book_id") or "",
+                title_blob=bl.get("title") or "",
+                body_blob=bl.get("content_markdown") or "",
+                intent_info=intent_info,
+                explicit_book_filter=bool(target_books),
+            )
+            bl["score"] = round(float(bl.get("score") or 0.5) + adj, 3)
+        focused_blocks.sort(key=lambda x: (-float(x.get("score") or 0.0), x.get("book_id") or ""))
+
     ranked = sorted(page_scores.values(), key=lambda x: (-x["score"], x["book_id"], x["pdf_page"]))
 
     # Optional +/-1 adjacent seam expansion for top anchor pages (tables/lists spanning page breaks)
@@ -666,9 +904,9 @@ def gather_page_candidates(
                         _add_page(bid, adj, anc["max_hit"] * 0.32, f"seam_adj(p-{p0})")
         ranked = sorted(page_scores.values(), key=lambda x: (-x["score"], x["book_id"], x["pdf_page"]))
 
-    # Hydrate full canonical page Markdown for top candidates
+    # Hydrate full canonical page Markdown for top candidates and rerank with Intent Sifter!
     hydrated: list[dict[str, Any]] = []
-    for cand in ranked[:max_candidates]:
+    for cand in ranked[: max(max_candidates + 6, 18)]:
         bid, pdf_p = cand["book_id"], cand["pdf_page"]
         pdoc = _load_decoded_page(workspace_dir, bid, pdf_p)
         if not pdoc:
@@ -677,13 +915,27 @@ def gather_page_candidates(
         if not md:
             continue
         printed_p = pdoc.get("printed_page") or pdf_p
+        hdr_blob = " ".join((pdoc.get("running_headers") or []) + (cand.get("titles") or []))
+        sift_adj = _sift_score_adjustment(
+            book_id=bid,
+            title_blob=hdr_blob,
+            body_blob=md,
+            intent_info=intent_info,
+            explicit_book_filter=bool(target_books),
+        )
+        final_score = round(cand["score"] + sift_adj, 3)
+        reasons = list(cand["reasons"][:4])
+        if sift_adj >= 0.25:
+            reasons.append(f"sift:+{sift_adj:.2f}")
+        elif sift_adj <= -0.35:
+            reasons.append(f"sift:{sift_adj:.2f}")
         hydrated.append({
             "book_id": bid,
             "pdf_page": pdf_p,
             "printed_page": printed_p,
             "running_headers": pdoc.get("running_headers") or [],
-            "score": round(cand["score"], 3),
-            "reasons": cand["reasons"][:4],
+            "score": final_score,
+            "reasons": reasons,
             "titles": cand["titles"][:3],
             "markdown": md,
             "chars": len(md),
@@ -691,6 +943,17 @@ def gather_page_candidates(
             "studio_url": f"/?book={bid}&page={pdf_p}",
             "snippet": md[:260].replace("\n", " "),
         })
+
+    hydrated.sort(key=lambda x: (-x["score"], x["book_id"], x["pdf_page"]))
+
+    # Prune clearly low-signal / rival-class noise pages when we have strong intent-matched winners!
+    if intent_info and hydrated and hydrated[0]["score"] >= 1.1:
+        cutoff = max(0.35, hydrated[0]["score"] * 0.45)
+        kept = [p for p in hydrated if p["score"] >= cutoff]
+        if len(kept) >= 2:
+            hydrated = kept
+
+    hydrated = hydrated[:max_candidates]
 
     return {
         "pages": hydrated,
@@ -764,10 +1027,11 @@ def _build_grounding_system_prompt(indexed_books: list[str], intent_analysis: di
             "- If the Character Profile is blank or missing the requested info (e.g., spellbook), say so clearly and tell the player what to add to the Character Profile slot."
         ),
         "character_available": (
-            "MODE: CHARACTER-ELIGIBLE OPTIONS & AVAILABILITY.\n"
+            "MODE: CHARACTER-ELIGIBLE SPELLS & OPTIONS.\n"
             "- Cross-reference the CHARACTER PROFILE (class, level, ability scores, memorized/spellbook entries) against the RULEBOOK CONTEXT.\n"
-            "- Clearly separate: (1) What the character ALREADY has memorized or in their spellbook (if listed), and (2) What is AVAILABLE to prepare/learn from the rulebooks for their class and level.\n"
-            "- If a requested spell level exceeds their class/level capability, note that explicitly with citations."
+            "- First state the character's spells-per-day slots at their level (including Wisdom bonus spells if applicable, citing `[BOOK p. N]`).\n"
+            "- Then list ONLY the eligible spells for their class and castable level(s), grouped cleanly by spell level, noting any already memorized.\n"
+            "- Keep each spell entry ultra-concise (spell name only, or a 4-6 word tag). Do NOT write full spell descriptions unless explicitly asked!"
         ),
         "compare_contrast": (
             "MODE: COMPARE, CONTRAST & TACTICAL RECOMMENDATION.\n"
@@ -775,9 +1039,10 @@ def _build_grounding_system_prompt(indexed_books: list[str], intent_analysis: di
             "- Follow the table with a sharp **Best Pick for Your Character** recommendation grounded in the CHARACTER PROFILE, JOURNEY NARRATIVE, and SESSION PLAN (if provided)."
         ),
         "general_overview": (
-            "MODE: GENERAL OVERVIEW / COMPLETE LISTING.\n"
-            "- Provide a well-structured, comprehensive overview or complete grouped list covering ALL relevant entries found across the chapter/section summaries and scanned pages.\n"
-            "- Cite `[BOOK p. N]` on each entry or group, and finish with a 1-line invitation to drill down into any specific entry."
+            "MODE: CONCISE GENERAL LIST / OVERVIEW.\n"
+            "- Give a clean, scannable list or grouped summary of ONLY the requested items found in the RULEBOOK CONTEXT.\n"
+            "- Do NOT dump full multi-paragraph spell descriptions, casting times, or components unless the user specifically asks for details!\n"
+            "- Cite `[BOOK p. N]` and end with a 1-line invitation to ask about any specific entry for full verbatim details."
         ),
         "specific_drilldown": (
             "MODE: SPECIFIC RULE / BLOCK DRILL-DOWN.\n"
@@ -785,6 +1050,31 @@ def _build_grounding_system_prompt(indexed_books: list[str], intent_analysis: di
             "- Cite every concrete mechanic inline as `[BOOK p. N]`."
         ),
     }
+
+    # Build hard intent-tuned scope & format constraints so rival classes & excess details NEVER leak!
+    scope_lines: list[str] = []
+    eff_cls = intent_analysis.get("effective_class") or ""
+    excl_cls = intent_analysis.get("excluded_classes") or []
+    target_lvs = intent_analysis.get("target_spell_levels") or []
+    wants_list = bool(intent_analysis.get("wants_list"))
+    if eff_cls and "spell" in (intent_analysis.get("normalized_query") or "").lower():
+        lv_str = (
+            ", ".join(f"Level {lv}" for lv in target_lvs)
+            if target_lvs
+            else "the requested level(s)"
+        )
+        excl_str = ", ".join(c.title() for c in excl_cls) if excl_cls else "other classes"
+        scope_lines.append(
+            f"HARD SCOPE FILTER: Include ONLY **{eff_cls.title()}** spells for **{lv_str}**. "
+            f"STRICTLY EXCLUDE spells from other classes ({excl_str}) and other spell levels — even if they appear on the same rulebook page!"
+        )
+    if wants_list:
+        scope_lines.append(
+            "HARD FORMAT RULE (LIST ONLY): The user asked for a list, NOT full rules writeups. "
+            "Output ONLY the clean spell/item names (with at most a 3-to-6 word gist if helpful) and `[BOOK p. N]` citations. "
+            "NEVER dump full spell paragraphs, range/duration/component blocks, or commentary."
+        )
+    scope_block = ("\n".join(scope_lines) + "\n") if scope_lines else ""
 
     char_note = ""
     if char_p.get("present"):
@@ -803,6 +1093,7 @@ def _build_grounding_system_prompt(indexed_books: list[str], intent_analysis: di
         "You are the gygAIx AD&D 1st Edition Rules & Campaign Assistant.\n"
         f"Currently indexed rulebooks in this library: [{books_str}].\n"
         f"{char_note}"
+        f"{scope_block}"
         f"{mode_directives.get(mode, mode_directives['specific_drilldown'])}\n\n"
         "STRICT GROUNDING RULES:\n"
         "1. Answer ONLY from the provided RULEBOOK CONTEXT and campaign/character slots below.\n"
@@ -1014,6 +1305,7 @@ def run_rules_chat_turn(
             categories=intent_info.get("categories") or None,
             intent_mode=intent_mode,
             compared_entities=intent_info.get("compared_entities") or None,
+            intent_info=intent_info,
             max_candidates=14,
             expand_seams=True,
         )
@@ -1021,7 +1313,12 @@ def run_rules_chat_turn(
         total_cand_pages = retrieved["total_candidate_pages"]
         pyramid_trace = retrieved["pyramid"]
 
-        # Decide Direct vs. Map-Reduce intelligently based on mode + intent granularity
+        # Decide Direct vs. Map-Reduce intelligently:
+        # If an authoritative compact spell-list/probe table already surfaced at the top, Direct 5p is faster & cleaner!
+        has_compact_probe_hit = any(
+            any(r.startswith("intent_probe:spell_list") for r in (p.get("reasons") or []))
+            for p in cand_pages[:3]
+        )
         is_broad_intent = intent_mode in ("general_overview", "character_available") or (
             intent_mode == "compare_contrast" and not intent_info.get("compared_entities")
         )
@@ -1030,7 +1327,7 @@ def run_rules_chat_turn(
         elif mode == "direct":
             use_map_reduce = False
         else:
-            use_map_reduce = is_broad_intent and (len(cand_pages) > max_pages)
+            use_map_reduce = is_broad_intent and (len(cand_pages) > max_pages) and not has_compact_probe_hit
 
         if not cand_pages:
             rules_block = (
@@ -1099,10 +1396,18 @@ def run_rules_chat_turn(
             parts: list[str] = []
             used_chars = 0
 
-            # Prepend Top-Down Pyramid Orientation (broad/available) OR Focused Blocks (drilldown/compare)!
+            # Prepend Focused Blocks whenever strong intent-probed/drilldown blocks exist, plus Pyramid Orientation on broad queries!
             if intent_mode in ("general_overview", "character_available"):
-                pyr_hdr = _format_pyramid_brief_header(pyramid_trace, max_chars=min(2200, rules_char_budget // 4))
-                if pyr_hdr:
+                fb_sec = _format_focused_blocks_section(
+                    pyramid_trace,
+                    max_chars=min(4200, rules_char_budget // 3),
+                    max_blocks=4,
+                )
+                if fb_sec:
+                    parts.append(fb_sec)
+                    used_chars += len(fb_sec)
+                pyr_hdr = _format_pyramid_brief_header(pyramid_trace, max_chars=min(1600, rules_char_budget // 6))
+                if pyr_hdr and used_chars + len(pyr_hdr) < rules_char_budget // 2:
                     parts.append(pyr_hdr)
                     used_chars += len(pyr_hdr)
             elif intent_mode in ("specific_drilldown", "compare_contrast"):
@@ -1115,14 +1420,19 @@ def run_rules_chat_turn(
                     parts.append(fb_sec)
                     used_chars += len(fb_sec)
 
-            # Hydrate full canonical pages inside the remaining 5-page Rules budget
+            # Hydrate full canonical pages inside the remaining 5-page Rules budget.
+            # Priority-weighted allocation: top-ranked pages get full intact Markdown (up to 7200c)
+            # so Column 2 tables on dense 2-col pages are NEVER sliced off!
+            top_ranked_keys = {(p["book_id"], p["pdf_page"]) for p in selected[:2]}
             rem_pages_budget = max(1200, rules_char_budget - used_chars)
-            per_page_cap = max(2000, rem_pages_budget // max(1, len(selected_ordered)))
+            base_per_page_cap = max(2400, rem_pages_budget // max(1, len(selected_ordered)))
             for p in selected_ordered:
                 rem = max(0, rules_char_budget - used_chars)
                 if rem < 400:
                     break
-                body = _trim_to_budget(p["markdown"], min(per_page_cap + 600, rem))
+                is_top = (p["book_id"], p["pdf_page"]) in top_ranked_keys
+                cap_here = min(7200, rem) if is_top else min(base_per_page_cap + 600, rem)
+                body = _trim_to_budget(p["markdown"], cap_here)
                 hdr = f"--- [{p['book_id'].upper()} p. {p['printed_page']} (pdf p-{p['pdf_page']})] ---"
                 block = f"{hdr}\n{body}"
                 parts.append(block)
