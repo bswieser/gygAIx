@@ -369,9 +369,21 @@ def build_semantic_chunks(
                 continue
 
             # Inline sub-topic boundary (e.g., "Scribe:", "Ship Crew:", "Spy:", "Weapon Maker:")
-            blk_subtopic = blk.get("subtopic")
-            if not blk_subtopic and not blk.get("stitched_from"):
-                blk_subtopic = extract_inline_subtopic(content)
+            # NEVER split on `property_list` blocks (e.g., "**Level:** 1") or generic continuation labels
+            # like "Explanation/Description:" — those belong inside the current entity/rule chunk!
+            _CONTINUATION_LABELS = {
+                "explanation/description", "explanation", "description", "note", "notes",
+                "effect", "effects", "example", "examples", "summary", "details",
+                "usage", "remarks", "special", "level", "range", "duration",
+                "area of effect", "components", "casting time", "saving throw",
+            }
+            blk_subtopic = None
+            if role != "property_list":
+                blk_subtopic = blk.get("subtopic")
+                if not blk_subtopic and not blk.get("stitched_from"):
+                    blk_subtopic = extract_inline_subtopic(content)
+                if blk_subtopic and blk_subtopic.strip(" *:").lower() in _CONTINUATION_LABELS:
+                    blk_subtopic = None
 
             if (
                 blk_subtopic
@@ -1173,9 +1185,12 @@ class RulesKnowledgeBase:
             sims = vc["mat"][idx_arr] @ q_vec
             sim_by_id = {vc["ids"][cand_indices[i]]: float(sims[i]) for i in range(len(cand_indices))}
 
-            # 2. Single-pass FTS5 BM25
+            # 2. Single-pass FTS5 BM25 (OR query + exact multi-word phrase match bonus!)
+            _fts_stop = {"tell", "me", "about", "what", "is", "are", "the", "a", "an", "how", "does", "do", "show", "give", "list", "for", "my", "of", "in", "on", "to", "details", "more"}
             fts_tokens = [t for t in re.findall(r"[a-zA-Z0-9]+", q_enriched) if len(t) >= 2][:16]
+            raw_content_toks = [t for t in re.findall(r"[a-zA-Z0-9]+", query.lower()) if len(t) >= 2 and t not in _fts_stop]
             fts_rank_by_id: dict[str, int] = {}
+            fts_phrase_ids: set[str] = set()
             if fts_tokens:
                 fts_q = " OR ".join(fts_tokens)
                 try:
@@ -1186,12 +1201,25 @@ class RulesKnowledgeBase:
                     fts_rank_by_id = {r["id"]: rank + 1 for rank, r in enumerate(fts_rows)}
                 except sqlite3.OperationalError:
                     pass
+            # Exact phrase FTS5 probe for 2..4 word entity names (e.g. `"magic missile"`, `"cure serious wounds"`)
+            if 2 <= len(raw_content_toks) <= 4:
+                phrase_str = " ".join(raw_content_toks)
+                try:
+                    p_rows = conn.execute(
+                        "SELECT id FROM nodes_fts WHERE nodes_fts MATCH ? ORDER BY bm25(nodes_fts) LIMIT 25",
+                        (f'"{phrase_str}"',),
+                    ).fetchall()
+                    fts_phrase_ids = {r["id"] for r in p_rows}
+                except sqlite3.OperationalError:
+                    pass
 
-            # Helper: composite relevance score for any node_id (cosine + FTS + theme/category boost)
+            # Helper: composite relevance score for any node_id (cosine + FTS + exact phrase + theme/category boost)
             def _node_score(nid: str, extra_boost: float = 0.0) -> float:
                 sc = max(0.0, sim_by_id.get(nid, 0.0))
                 if nid in fts_rank_by_id:
                     sc += 0.35 / (1.0 + 0.12 * fts_rank_by_id[nid])
+                if nid in fts_phrase_ids:
+                    sc += 0.55
                 vidx = vc["id_to_idx"].get(nid)
                 if vidx is not None:
                     if theme_set and (vc["themes"][vidx] & theme_set):

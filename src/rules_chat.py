@@ -242,9 +242,11 @@ def _score_title_match(title: str, q_tokens: list[str], raw_q_low: str) -> float
             matched += 1
     if matched == 0:
         return 0.0
-    # Require >= 2 tokens matched unless the title itself is a 1-word exact match (e.g., "Sages", "Hirelings", "Morale")
-    if matched == 1 and len(q_tokens) >= 2 and len(t_toks) > 2:
-        return 0.0
+    # Prevent a 1-word partial Index hit (e.g., "Missile") from hijacking a multi-word entity query ("magic missile")!
+    if matched == 1 and len(q_tokens) >= 2:
+        # Allow 1-token match ONLY if the user explicitly typed a 1-word exact match for that topic or it's a long specific term (>= 7 chars)
+        if len(t_toks) > 1 or not any(len(qt) >= 7 and qt in t_toks for qt in q_tokens):
+            return 0.0
     coverage_q = matched / float(len(q_tokens))
     coverage_t = matched / float(max(1, len(t_toks)))
     score = (coverage_q * 0.55) + (coverage_t * 0.45)

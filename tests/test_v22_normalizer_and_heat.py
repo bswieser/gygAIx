@@ -163,6 +163,42 @@ class TestFactoid5W1HAndHeatRetriever(unittest.TestCase):
             )
             self.assertTrue(any("thermal_carry" in (b.get("signals") or []) for b in res2["hot_blocks"]))
 
+    def test_entity_heading_property_list_and_explanation_stay_unified_and_exact_phrase_wins(self):
+        with tempfile.TemporaryDirectory() as td:
+            kb = RulesKnowledgeBase(db_path=Path(td) / "entity_test.db")
+            kb.embedder = _OfflineHashEmbedder()
+            book_json = {
+                "book_id": "ph",
+                "pages": [
+                    {
+                        "pdf_page": 68,
+                        "printed_page": 67,
+                        "blocks": [
+                            {"id": "p-68:b1", "role": "header", "content": "Magic Missile (Evocation)", "breadcrumb": ["MAGIC-USER SPELLS"]},
+                            {"id": "p-68:b2", "role": "property_list", "content": "**Level:** 1\n**Range:** 6'' + 1''/level\n**Casting Time:** 1 segment", "structured_kv": {"Level": "1", "Range": "6'' + 1''/level"}, "breadcrumb": ["MAGIC-USER SPELLS"]},
+                            {"id": "p-68:b3", "role": "paragraph", "content": "Explanation/Description: Use of the *magic missile* spell creates one or more magical missiles which dart forth and deal 1d4+1 damage each.", "breadcrumb": ["MAGIC-USER SPELLS"]},
+                        ],
+                    },
+                    {
+                        "pdf_page": 63,
+                        "printed_page": 63,
+                        "blocks": [
+                            {"id": "p-63:b1", "role": "header", "content": "MISSILE DISCHARGE", "breadcrumb": ["COMBAT"]},
+                            {"id": "p-63:b2", "role": "paragraph", "content": "Missile weapons like bows and slings fire missiles in combat.", "breadcrumb": ["COMBAT"]},
+                        ],
+                    },
+                ],
+            }
+            kb.index_book(book_json, {})
+            leaves = kb.get_leaf_nodes("ph")
+            # Magic Missile header + property_list + Explanation/Description MUST be ONE unified node!
+            mm_nodes = [n for n in leaves if "magic missile" in n["title"].lower()]
+            self.assertEqual(len(mm_nodes), 1)
+
+            pyr = kb.hierarchical_drill_down("tell me about magic missile", book_ids=["ph"])
+            self.assertEqual(pyr["blocks"][0]["title"], "Magic Missile (Evocation)")
+            self.assertIn("1d4+1", pyr["blocks"][0]["content_markdown"])
+
 
 if __name__ == "__main__":
     unittest.main()

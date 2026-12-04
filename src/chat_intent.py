@@ -303,7 +303,6 @@ def analyze_chat_intent(
     spell_level = int(m_sl.group(1) or m_sl.group(2)) if m_sl else None
     m_cls = _ALL_CLASSES_RE.search(raw_q)
     query_class = _CLASS_CANONICAL.get(m_cls.group(1).lower(), "") if m_cls else ""
-    effective_class = query_class or (char_info.get("class_name") or "")
 
     # Extract themes, categories, metanyms deterministically from metanyms.json (0 LLM calls!)
     themes = _classify_themes(norm_q, cfg)
@@ -316,6 +315,12 @@ def analyze_chat_intent(
     is_char_avail = bool(_CHAR_AVAILABLE_RE.search(norm_q))
     is_compare = bool(_COMPARE_CONTRAST_RE.search(norm_q)) or bool(compared_entities)
     is_general = bool(_GENERAL_OVERVIEW_RE.search(norm_q))
+
+    # Only inherit the Character Profile's class on personal/available/recommendation/level-list queries —
+    # NEVER lock named specific lookups ("tell me about magic missile") to the PC's class!
+    refs_pc = bool(re.search(r"\b(my|mine|for\s+me|to\s+me|can\s+i|do\s+i|should\s+i|i\s+have|am\s+i)\b", raw_q, re.I))
+    inherit_pc_class = refs_pc or is_char_avail or (is_compare and not compared_entities) or (is_general and spell_level is not None)
+    effective_class = query_class or (char_info.get("class_name") or "" if inherit_pc_class else "")
 
     # Priority resolution:
     # 1. Pure character sheet / spellbook lookup ("show me my spellbook") — unless also asking "best" or "compare"

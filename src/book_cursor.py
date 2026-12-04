@@ -1542,7 +1542,8 @@ class DivideAndConquerDecoder:
             lines.append(f"Expected page topics (from TOC/Index): {topic_hint}")
         if glossary:
             lines.append(f"Known domain terms/abbreviations: {glossary}")
-        if prev_tail:
+        # Never pass `prev_tail` into short headers/captions/tables (prevents small VLMs echoing prose onto headings!)
+        if prev_tail and role not in ("header", "section_header", "subsection_header", "caption", "table", "property_list", "running_header", "page_number"):
             lines.append(f"Preceding text ended with: \"...{prev_tail[-140:]}\"")
 
         if indent_profile and indent_profile.get("has_dot_leaders"):
