@@ -74,6 +74,7 @@ from src.qa_agents import (
 from src.rationalizer import apply_rationalization_fixes, rationalize_page
 from src.rules_chat import PAGE_CHARS, run_rules_chat_turn
 from src.llm_pool import PRIORITY_INTERACTIVE, PoolOllamaAdapter, get_global_llm_pool
+from src.block_normalizer import normalize_decoded_block
 from src.dot_renderer import extract_block_dot_source, modify_dot_source, render_dot_to_png_bytes
 from src.semantic_index import DEFAULT_EMBED_URL, Embedder768, RulesKnowledgeBase
 
@@ -1524,6 +1525,12 @@ def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
                     hints["breadcrumb_str"] = f"{book_id.upper()} p.{snap_doc.get('printed_page') or pnum}"
                 hints["prev_tail"] = ""
                 dec = decoder.decode_block(hi_img, target_blk, hints, dirs["assets"], pid)
+                # Normalize newly decoded block (e.g. 2-space aligned borderless table -> GFM pipes!)
+                _tmp_norm = {"role": target_blk["role"], **dec}
+                if normalize_decoded_block(_tmp_norm):
+                    dec["content"] = _tmp_norm.get("content", dec.get("content", ""))
+                    if "structured_kv" in _tmp_norm:
+                        dec["structured_kv"] = _tmp_norm["structured_kv"]
 
         # Re-read the FRESHEST decoded_p-*.json under page lock and merge ONLY this block!
         full_id = f"{pid}:{short_id}"
@@ -1648,6 +1655,11 @@ def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
                 hints["prev_tail"] = ""
                 for lb in to_decode:
                     dec = decoder.decode_block(hi_img, lb, hints, dirs["assets"], pid)
+                    _tmp_norm = {"role": lb["role"], **dec}
+                    if normalize_decoded_block(_tmp_norm):
+                        dec["content"] = _tmp_norm.get("content", dec.get("content", ""))
+                        if "structured_kv" in _tmp_norm:
+                            dec["structured_kv"] = _tmp_norm["structured_kv"]
                     fresh_results[lb["id"]] = (lb, dec)
 
         with get_page_lock(book_id, pnum):

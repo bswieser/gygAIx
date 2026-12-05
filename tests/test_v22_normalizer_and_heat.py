@@ -121,6 +121,18 @@ class TestContentAgnosticBlockNormalizer(unittest.TestCase):
         self.assertEqual(b_enum["role"], "list")
         self.assertIn("- ALPHA", b_enum["content"])
 
+        # 4. Compact 2-space-aligned numeric/range borderless table with title -> GFM pipe table!
+        b_range = {
+            "id": "p-17:b19",
+            "role": "table",
+            "content": "Leader\n\n01-40  5th level, plate mail & shield\n41-75  6th level, magic spear\n76-95  6th level, +1 plate mail\n96-00  7th level, heavy warhorse",
+        }
+        self.assertTrue(normalize_decoded_block(b_range))
+        self.assertEqual(b_range["role"], "table")
+        self.assertTrue(b_range["content"].startswith("| # | Leader |"))
+        self.assertIn("| 01-40 | 5th level, plate mail & shield |", b_range["content"])
+        self.assertIn("| 96-00 | 7th level, heavy warhorse |", b_range["content"])
+
 
 class TestFactoid5W1HAndHeatRetriever(unittest.TestCase):
     def test_extract_factoid_5w1h_edges_from_properties_and_breadcrumbs(self):

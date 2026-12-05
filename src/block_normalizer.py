@@ -196,47 +196,75 @@ def _try_convert_single_col_enum_list(text: str) -> str | None:
 
 def _try_convert_space_aligned_table(text: str) -> str | None:
     """
-    Converts a pure space-aligned borderless table (e.g. `Item    Cost`) into a GFM pipe table
-    when >= 3 rows share consistent multi-space (`>= 3` spaces) column splits.
+    Converts a pure space-aligned borderless table (e.g. `Item    Cost` or `01-40  Result`)
+    into a GFM pipe table when >= 3 rows share consistent multi-space column splits
+    (trying `>= 3` spaces first, then `>= 2` spaces for compact 2-space-aligned tables
+    like numeric/range lookup tables).
     """
     lines = [ln.rstrip() for ln in (text or "").splitlines() if ln.strip()]
     if len(lines) < 3 or any(ln.lstrip().startswith("|") for ln in lines):
         return None
 
-    # Optional single-line title above the rows (no multi-space split)
-    title_prefix = ""
-    body_lines = lines
-    if not re.search(r"\S\s{3,}\S", lines[0]) and len(lines) >= 4:
-        title_prefix = lines[0].strip()
-        body_lines = lines[1:]
+    for min_spaces in (3, 2):
+        sep_re = re.compile(rf"\s{{{min_spaces},}}")
+        # Optional single-line title above the rows (no multi-space split)
+        title_prefix = ""
+        body_lines = lines
+        if not sep_re.search(lines[0].strip()) and len(lines) >= 3:
+            title_prefix = lines[0].strip(" *#:")
+            body_lines = lines[1:]
 
-    split_rows: list[list[str]] = []
-    for ln in body_lines:
-        cols = [c.strip() for c in re.split(r"\s{3,}", ln.strip()) if c.strip()]
-        if len(cols) >= 2:
-            split_rows.append(cols)
+        if len(body_lines) < 2:
+            continue
 
-    if len(split_rows) < 3 or len(split_rows) / float(len(body_lines)) < 0.75:
-        return None
+        split_rows: list[list[str]] = []
+        for ln in body_lines:
+            cols = [c.strip() for c in sep_re.split(ln.strip()) if c.strip()]
+            if len(cols) >= 2:
+                split_rows.append(cols)
 
-    # Require consistent column count across majority of rows (2..6 columns)
-    counts: dict[int, int] = {}
-    for r in split_rows:
-        counts[len(r)] = counts.get(len(r), 0) + 1
-    mode_cols, mode_freq = max(counts.items(), key=lambda kv: kv[1])
-    if mode_cols < 2 or mode_cols > 6 or mode_freq / float(len(split_rows)) < 0.75:
-        return None
+        min_req = 3 if min_spaces == 3 else 2
+        if len(split_rows) < min_req or len(split_rows) / float(len(body_lines)) < 0.75:
+            continue
+        # For compact 2-space splits, require >= 3 rows OR numeric/range index col-0 so prose never false-triggers!
+        if min_spaces == 2 and len(split_rows) < 3:
+            if not all(_DATA_ROW_FIRST_CELL_RE.match(r[0]) for r in split_rows):
+                continue
 
-    norm_rows = [
-        (r[:mode_cols] if len(r) >= mode_cols else r + [""] * (mode_cols - len(r)))
-        for r in split_rows
-    ]
-    # Check if row 0 is already a header vs data; always emit valid GFM table
-    hdr = "| " + " | ".join(norm_rows[0]) + " |"
-    sep = "| " + " | ".join("---" for _ in range(mode_cols)) + " |"
-    data = ["| " + " | ".join(r) + " |" for r in norm_rows[1:]]
-    tbl_md = "\n".join([hdr, sep] + data)
-    return f"**{title_prefix}**\n\n{tbl_md}" if title_prefix else tbl_md
+        # Require consistent column count across majority of rows (2..6 columns)
+        counts: dict[int, int] = {}
+        for r in split_rows:
+            counts[len(r)] = counts.get(len(r), 0) + 1
+        mode_cols, mode_freq = max(counts.items(), key=lambda kv: kv[1])
+        if mode_cols < 2 or mode_cols > 6 or mode_freq / float(len(split_rows)) < 0.75:
+            continue
+
+        norm_rows = [
+            (r[:mode_cols] if len(r) >= mode_cols else r + [""] * (mode_cols - len(r)))
+            for r in split_rows
+        ]
+        # If row 0 is already numeric/range data (e.g. `01-40`), preserve it as a data row
+        # and synthesize a clean header using `title_prefix` (or generic column labels)!
+        if _DATA_ROW_FIRST_CELL_RE.match(norm_rows[0][0]):
+            if mode_cols == 2 and title_prefix:
+                hdr_cells = ["#", title_prefix]
+                emit_title = False
+            else:
+                hdr_cells = ["#"] + [f"Column {i}" for i in range(2, mode_cols + 1)]
+                emit_title = bool(title_prefix)
+            data_rows = norm_rows
+        else:
+            hdr_cells = norm_rows[0]
+            data_rows = norm_rows[1:]
+            emit_title = bool(title_prefix)
+
+        hdr = "| " + " | ".join(hdr_cells) + " |"
+        sep = "| " + " | ".join("---" for _ in range(mode_cols)) + " |"
+        data = ["| " + " | ".join(r) + " |" for r in data_rows]
+        tbl_md = "\n".join([hdr, sep] + data)
+        return f"**{title_prefix}**\n\n{tbl_md}" if emit_title else tbl_md
+
+    return None
 
 
 def _try_merge_detached_table_header(prev_block: dict[str, Any], table_block: dict[str, Any]) -> bool:
