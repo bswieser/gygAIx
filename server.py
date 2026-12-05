@@ -2699,6 +2699,7 @@ def api_rules_chat(req: RulesChatRequest):
             character_text=req.character_text,
             history_summary=req.history_summary,
             prior_heat=req.prior_heat,
+            llm_busy=bool(JOBS.snapshot().get("running")),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

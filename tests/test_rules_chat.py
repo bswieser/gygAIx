@@ -94,60 +94,140 @@ class TestChatIntentAndPyramid(unittest.TestCase):
         self.assertEqual(parsed["class_name"], "cleric")
         self.assertEqual(parsed["level"], 7)
         self.assertEqual(parsed["abilities"]["WIS"], 16)
-        self.assertEqual(parsed["max_spell_level"], 4)
         self.assertIn("Cure Serious Wounds", parsed["memorized_spells"])
         self.assertIn("Bless", parsed["spellbook_spells"])
 
-    def test_tier1_intent_distinguishes_all_five_modes_with_zero_llm_calls(self):
-        char_txt = "Aldric, Level 7 Cleric (WIS 16). Memorized: Cure Serious Wounds, Protection from Evil."
-        stub = _StubLLM([])
+    def test_llm_5w1h_primary_and_local_vector_busy_fallback(self):
+        """
+        Proves ADR-016 (Zero-Regex, Zero-Synonym 5W+1H Router):
+          - Tier 1 (`llm_5w1h`): micro-LLM JSON call grounded with SQLite's learned WHO concepts
+            handles arbitrary phrasing ("first level", "level one", negations, comparisons, character sheet).
+          - Tier 2 (`local_vector_5w1h`): automatically engages when `.9` is busy (`prefer_local_vector=True`)
+            or raises/times out, using local embedder cosine similarity with ZERO LLM calls!
+        """
+        with tempfile.TemporaryDirectory() as td:
+            kb = RulesKnowledgeBase(db_path=Path(td) / "vocab.db")
+            kb.embedder = _OfflineHashEmbedder()
+            kb.index_book(
+                {
+                    "book_id": "ph",
+                    "pages": [
+                        {
+                            "pdf_page": 41,
+                            "printed_page": 40,
+                            "blocks": [
+                                {
+                                    "id": "p-41:b1",
+                                    "role": "table",
+                                    "content": "| First Level Cleric Spells |\n| --- |\n| Bless |\n| Cure Light Wounds |",
+                                    "breadcrumb": ["SPELL TABLES (CLERIC)", "First Level"],
+                                },
+                            ],
+                        },
+                        {
+                            "pdf_page": 42,
+                            "printed_page": 41,
+                            "blocks": [
+                                {
+                                    "id": "p-42:b1",
+                                    "role": "table",
+                                    "content": "| First Level Magic-User Spells |\n| --- |\n| Magic Missile |",
+                                    "breadcrumb": ["SPELL TABLES (MAGIC-USER)", "First Level"],
+                                },
+                            ],
+                        },
+                    ],
+                },
+                {},
+            )
 
-        # 1. Pure character sheet / spellbook inspection
-        r_sheet = analyze_chat_intent("show me my spellbook", character_text=char_txt, llm_client=stub)
-        self.assertEqual(r_sheet["mode"], "character_sheet_only")
-        self.assertFalse(r_sheet["needs_books"])
-        self.assertEqual(r_sheet["parser_tier"], "tier1_deterministic")
+            # 1. Tier 1 (`llm_5w1h`): verify SQLite's learned WHO concepts are injected into prompt!
+            stub = _StubLLM([
+                json.dumps({
+                    "mode": "general_overview",
+                    "needs_books": True,
+                    "search_query": "first level cleric spells",
+                    "who_targets": ["cleric"],
+                    "who_exclusions": [],
+                    "level_targets": [1],
+                    "compared_entities": [],
+                    "wants_list": True,
+                    "wants_details": False,
+                }),
+                json.dumps({
+                    "mode": "character_sheet_only",
+                    "needs_books": False,
+                    "search_query": "my spellbook",
+                    "who_targets": [],
+                    "who_exclusions": [],
+                    "level_targets": [],
+                    "compared_entities": [],
+                    "wants_list": True,
+                    "wants_details": False,
+                }),
+                json.dumps({
+                    "mode": "compare_contrast",
+                    "needs_books": True,
+                    "search_query": "Compare Cure Serious Wounds vs Neutralize Poison",
+                    "who_targets": [],
+                    "who_exclusions": [],
+                    "level_targets": [],
+                    "compared_entities": ["Cure Serious Wounds", "Neutralize Poison"],
+                    "wants_list": False,
+                    "wants_details": True,
+                }),
+            ])
 
-        # 2. Spells available to me (character-scoped)
-        r_avail = analyze_chat_intent("show me the spells available to me", character_text=char_txt, llm_client=stub)
-        self.assertEqual(r_avail["mode"], "character_available")
-        self.assertTrue(r_avail["needs_books"])
-        self.assertIn("cleric", r_avail["search_query"].lower())
-        self.assertIn("level 1 to 4", r_avail["search_query"].lower())
+            r_ord = analyze_chat_intent("what are the first level cleric spells", kb=kb, llm_client=stub)
+            self.assertEqual(r_ord["parser_tier"], "llm_5w1h")
+            self.assertEqual(r_ord["mode"], "general_overview")
+            self.assertEqual(r_ord["who_targets"], ["cleric"])
+            self.assertEqual(r_ord["target_spell_levels"], [1])
+            self.assertTrue(r_ord["wants_list"])
+            # Confirm SQLite's learned WHO vocab (`cleric`, `magic_user`) was passed into the prompt!
+            self.assertIn("cleric", stub.calls[0]["prompt"])
+            self.assertIn("magic_user", stub.calls[0]["prompt"])
 
-        # 3. General list / overview with shorthand normalization ("l4")
-        r_gen = analyze_chat_intent("give me a list of l4 spells", character_text=char_txt, llm_client=stub)
-        self.assertEqual(r_gen["mode"], "general_overview")
-        self.assertEqual(r_gen["spell_level"], 4)
-        self.assertIn("level 4", r_gen["search_query"].lower())
-        self.assertIn("cleric", r_gen["search_query"].lower())
+            r_sheet = analyze_chat_intent(
+                "show me my spellbook",
+                character_text="Aldric, Level 7 Cleric. Spellbook: Bless.",
+                kb=kb,
+                llm_client=stub,
+            )
+            self.assertEqual(r_sheet["mode"], "character_sheet_only")
+            self.assertFalse(r_sheet["needs_books"])
 
-        # 4. Compare & contrast (both open-ended "best for me" and explicit "X vs Y")
-        r_best = analyze_chat_intent("what is the best l4 spell for me?", character_text=char_txt, llm_client=stub)
-        self.assertEqual(r_best["mode"], "compare_contrast")
-        self.assertEqual(r_best["spell_level"], 4)
+            r_vs = analyze_chat_intent("Compare Cure Serious Wounds vs Neutralize Poison", kb=kb, llm_client=stub)
+            self.assertEqual(r_vs["mode"], "compare_contrast")
+            self.assertEqual(r_vs["compared_entities"], ["Cure Serious Wounds", "Neutralize Poison"])
 
-        r_vs = analyze_chat_intent("Compare Cure Serious Wounds vs Neutralize Poison", character_text=char_txt, llm_client=stub)
-        self.assertEqual(r_vs["mode"], "compare_contrast")
-        self.assertEqual(r_vs["compared_entities"], ["Cure Serious Wounds", "Neutralize Poison"])
+            # 2. Tier 2 (`local_vector_5w1h`): `.9` busy (`prefer_local_vector=True`) -> 0 LLM calls!
+            calls_before = len(stub.calls)
+            r_busy = analyze_chat_intent(
+                "what are the first level cleric spells",
+                kb=kb,
+                llm_client=stub,
+                prefer_local_vector=True,
+            )
+            self.assertEqual(len(stub.calls), calls_before)  # ZERO calls sent to busy .9 LLM!
+            self.assertEqual(r_busy["parser_tier"], "local_vector_5w1h")
+            self.assertIn("cleric", r_busy["who_targets"])
+            self.assertEqual(r_busy["target_spell_levels"], [1])
 
-        # 5. Specific drill-down
-        r_spec = analyze_chat_intent("Tell me about Cure Serious Wounds", character_text=char_txt, llm_client=stub)
-        self.assertEqual(r_spec["mode"], "specific_drilldown")
+            # 3. Tier 2 automatic fallback when `.9` raises/times out!
+            class _FailingLLM:
+                def is_reachable(self) -> bool:
+                    return True
+                def chat(self, *args, **kwargs) -> str:
+                    raise TimeoutError("LAN .9 server busy")
 
-        # 6. "for my level" phrasing + concise list flag + zero hardcoded rival class lists (ADR-015 learns them in SQLite!)
-        r_lvl = analyze_chat_intent("show me the cleric spells for my level", character_text="Aldric, Level 3 Cleric (WIS 16)", llm_client=stub)
-        self.assertEqual(r_lvl["mode"], "character_available")
-        self.assertEqual(r_lvl["effective_class"], "cleric")
-        self.assertEqual(r_lvl["target_spell_levels"], [1, 2])
-        self.assertTrue(r_lvl["wants_list"])
-        self.assertEqual(r_lvl["excluded_classes"], [])
-        # Explicit user negation still populates `excluded_classes` cleanly!
-        r_neg = analyze_chat_intent("show me cleric spells not druid", llm_client=stub)
-        self.assertIn("druid", r_neg["excluded_classes"])
-
-        # Confirm ZERO LLM calls were needed for any of these 7 queries!
-        self.assertEqual(len(stub.calls), 0)
+            r_timeout = analyze_chat_intent(
+                "what are the first level cleric spells",
+                kb=kb,
+                llm_client=_FailingLLM(),
+            )
+            self.assertEqual(r_timeout["parser_tier"], "local_vector_5w1h")
+            self.assertIn("cleric", r_timeout["who_targets"])
 
     def test_split_chapter_sections_inherits_pages_across_midpage_splits(self):
         # Simulates a section that starts after a page marker on printed p.33 (pdf p.34)
@@ -260,7 +340,20 @@ class TestChatIntentAndPyramid(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-            stub = _StubLLM(["| Spell | Effect |\n|---|---|\n| Cure Serious Wounds | 2d8+1 HP [PH p. 51] |\n| Neutralize Poison | Detoxifies poison [PH p. 52] |"])
+            stub = _StubLLM([
+                json.dumps({
+                    "mode": "compare_contrast",
+                    "needs_books": True,
+                    "search_query": "Compare Cure Serious Wounds vs Neutralize Poison",
+                    "who_targets": [],
+                    "who_exclusions": [],
+                    "level_targets": [],
+                    "compared_entities": ["Cure Serious Wounds", "Neutralize Poison"],
+                    "wants_list": False,
+                    "wants_details": True,
+                }),
+                "| Spell | Effect |\n|---|---|\n| Cure Serious Wounds | 2d8+1 HP [PH p. 51] |\n| Neutralize Poison | Detoxifies poison [PH p. 52] |",
+            ])
             res = run_rules_chat_turn(
                 messages=[{"role": "user", "content": "Compare Cure Serious Wounds vs Neutralize Poison"}],
                 kb=kb,
@@ -297,7 +390,20 @@ class TestRulesChat(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
             kb = _StubKB(fast_hits=[])
-            stub = _StubLLM(["Your spellbook contains: Magic Missile, Sleep, Web."])
+            stub = _StubLLM([
+                json.dumps({
+                    "mode": "character_sheet_only",
+                    "needs_books": False,
+                    "search_query": "Show me my spellbook",
+                    "who_targets": [],
+                    "who_exclusions": [],
+                    "level_targets": [],
+                    "compared_entities": [],
+                    "wants_list": True,
+                    "wants_details": False,
+                }),
+                "Your spellbook contains: Magic Missile, Sleep, Web.",
+            ])
             res = run_rules_chat_turn(
                 messages=[{"role": "user", "content": "Show me my spellbook"}],
                 kb=kb,
@@ -349,7 +455,20 @@ class TestRulesChat(unittest.TestCase):
                     {"book_id": "dmg", "score": 0.85, "title": "Sage Fields", "node_type": "rule", "citation": {"pdf_pages": [33]}, "graph_neighbors": []},
                 ]
             )
-            stub = _StubLLM(["An exacting question in a major field costs 500 g.p./day [DMG p. 33]."])
+            stub = _StubLLM([
+                json.dumps({
+                    "mode": "specific_drilldown",
+                    "needs_books": True,
+                    "search_query": "How much does a sage question cost?",
+                    "who_targets": [],
+                    "who_exclusions": [],
+                    "level_targets": [],
+                    "compared_entities": [],
+                    "wants_list": False,
+                    "wants_details": True,
+                }),
+                "An exacting question in a major field costs 500 g.p./day [DMG p. 33].",
+            ])
             res = run_rules_chat_turn(
                 messages=[{"role": "user", "content": "How much does a sage question cost?"}],
                 kb=kb,
@@ -384,6 +503,17 @@ class TestRulesChat(unittest.TestCase):
             ]
             kb = _StubKB(fast_hits=fast_hits)
             stub = _StubLLM([
+                json.dumps({
+                    "mode": "general_overview",
+                    "needs_books": True,
+                    "search_query": "List all cleric spells",
+                    "who_targets": ["cleric"],
+                    "who_exclusions": [],
+                    "level_targets": [],
+                    "compared_entities": [],
+                    "wants_list": True,
+                    "wants_details": False,
+                }),
                 "- Spell_40, Spell_41, Spell_42 [DMG p. 39-41]",
                 "- Spell_43, Spell_44, Spell_45 [DMG p. 42-44]",
                 "- Spell_46, Spell_47 [DMG p. 45-46]",

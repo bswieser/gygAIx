@@ -1135,6 +1135,7 @@ def run_rules_chat_turn(
     history_summary: str = "",
     prior_heat: Optional[dict[str, float]] = None,
     active_overrides: Optional[list[str]] = None,
+    llm_busy: bool = False,
 ) -> dict[str, Any]:
     """
     Executes one smart grounded multi-shot chat turn under the strict 10-page context budget:
@@ -1168,7 +1169,7 @@ def run_rules_chat_turn(
         max_chars=PAGE_CHARS,
     )
 
-    # 2. Universal 5W+H + Character Profile + Granularity Intent Analysis (Zero-LLM Tier 1 -> Micro-LLM Tier 2)
+    # 2. Zero-Regex 5W+1H Intent Analysis (ADR-016: Micro-LLM -> automatic Local 768-d Vector fallback when .9 is busy!)
     intent_info = analyze_chat_intent(
         user_q,
         recent_messages=recent_msgs,
@@ -1178,6 +1179,9 @@ def run_rules_chat_turn(
         plan_text=plan_text,
         llm_client=llm_client,
         model=model,
+        kb=kb,
+        book_ids=book_ids,
+        prefer_local_vector=llm_busy,
     )
     intent_mode = intent_info["mode"]
     rewritten_q = intent_info["search_query"]
@@ -1240,8 +1244,9 @@ def run_rules_chat_turn(
         heat_packed_blocks: list[dict[str, Any]] = []
         heat_md = ""
         if use_heat_engine:
-            mentioned = list(intent_info.get("mentioned_classes") or [])
-            who_tgts = mentioned if mentioned else ([intent_info["effective_class"]] if intent_info.get("effective_class") else [])
+            who_tgts = list(intent_info.get("who_targets") or intent_info.get("mentioned_classes") or [])
+            if not who_tgts and intent_info.get("effective_class"):
+                who_tgts = [intent_info["effective_class"]]
             heat_res = retrieve_hot_chunks(
                 sub_queries=sub_queries_used,
                 kb=kb,

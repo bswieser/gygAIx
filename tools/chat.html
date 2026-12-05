@@ -562,9 +562,15 @@ function renderChatFeed() {
       const modeBadge = ia.mode
         ? `<span class="meta-tag intent-mode" title="5W+H Granularity Mode">${esc(modeLabels[ia.mode] || ia.mode)}</span>`
         : "";
-      const tierBadge = ia.parser_tier === "tier1_deterministic"
-        ? `<span class="meta-tag tier1" title="Zero-LLM deterministic 5W+H parser">Tier-1 (0 LLM)</span>`
-        : (ia.parser_tier ? `<span class="meta-tag" title="Micro-LLM pronoun/context resolver">Tier-2 Rewrite</span>` : "");
+      const tierLabels = {
+        llm_5w1h: "LLM 5W+1H",
+        local_vector_5w1h: "Local 768-d Vector",
+        offline_fallback: "Offline Default",
+        tier1_deterministic: "Tier-1",
+      };
+      const tierBadge = ia.parser_tier
+        ? `<span class="meta-tag ${ia.parser_tier === "local_vector_5w1h" ? "tier1" : ""}" title="5W+1H Intent Router Tier (ADR-016)">${esc(tierLabels[ia.parser_tier] || ia.parser_tier)}</span>`
+        : "";
       let strat = "";
       if (m.meta.strategy_used === "map_reduce") {
         strat = `<span class="meta-tag mr">Map-Reduce (${(m.meta.map_reduce_trace || []).length} batches, ${m.meta.stats?.pages_sent || 0}p)</span>`;

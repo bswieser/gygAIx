@@ -109,6 +109,8 @@ class OllamaClient:
         num_predict: int = 1536,
         json_mode: bool = False,
         think: bool = False,
+        timeout_s: Optional[int] = None,
+        retries: int = 3,
     ) -> str:
         import time as _time
 
@@ -139,14 +141,16 @@ class OllamaClient:
         t0 = _time.perf_counter()
         last_err: Optional[Exception] = None
         resp = None
-        for attempt in range(3):
+        eff_timeout = int(timeout_s) if timeout_s is not None else self.timeout_s
+        max_attempts = max(1, int(retries))
+        for attempt in range(max_attempts):
             try:
-                resp = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=self.timeout_s)
+                resp = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=eff_timeout)
                 if resp.status_code == 400 and "think" in resp.text.lower():
                     # Graceful fallback for older Ollama servers or models that reject the `think` field
                     payload.pop("think", None)
-                    resp = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=self.timeout_s)
-                if resp.status_code in (500, 502, 503) and attempt < 2:
+                    resp = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=eff_timeout)
+                if resp.status_code in (500, 502, 503) and attempt < max_attempts - 1:
                     # Transient Ollama VRAM swap / OOM hiccup -> brief backoff & retry
                     _time.sleep(2.5 * (attempt + 1))
                     continue
@@ -154,7 +158,7 @@ class OllamaClient:
                 break
             except requests.RequestException as exc:
                 last_err = exc
-                if attempt < 2:
+                if attempt < max_attempts - 1:
                     _time.sleep(2.5 * (attempt + 1))
                     continue
                 raise
