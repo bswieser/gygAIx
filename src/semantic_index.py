@@ -94,7 +94,14 @@ class Embedder768:
             return [], self.model if self.online else "offline_hash_768_fallback"
         prefixed = [f"search_document: {t}" for t in texts]
         if self.online:
-            raw_vecs = self.client.embed_batch(prefixed, model=self.model, batch_size=batch_size)
+            try:
+                from src.llm_pool import get_global_llm_pool
+                pool_ctx = get_global_llm_pool().reserve_embed_slot()
+            except Exception:
+                import contextlib
+                pool_ctx = contextlib.nullcontext()
+            with pool_ctx:
+                raw_vecs = self.client.embed_batch(prefixed, model=self.model, batch_size=batch_size)
             out: list[np.ndarray] = []
             for v in raw_vecs:
                 vec = np.asarray(v, dtype=np.float32)

@@ -1564,6 +1564,7 @@ def run_rules_chat_turn(
             "prompt_chars": len(final_prompt),
             "prompt_tokens": prompt_toks,
             "eval_tokens": eval_toks,
-            "model": model,
+            "model": (getattr(llm_client, "last_route", None) or {}).get("model") or model,
+            "worker_route": getattr(llm_client, "last_route", None),
         },
     }

@@ -73,6 +73,7 @@ from src.qa_agents import (
 )
 from src.rationalizer import apply_rationalization_fixes, rationalize_page
 from src.rules_chat import PAGE_CHARS, run_rules_chat_turn
+from src.llm_pool import PRIORITY_INTERACTIVE, PoolOllamaAdapter, get_global_llm_pool
 from src.semantic_index import DEFAULT_EMBED_URL, Embedder768, RulesKnowledgeBase
 
 BOOKS_DIR = ROOT / "books"
@@ -148,8 +149,18 @@ class JobManager:
             }
 
         def runner():
+            import contextlib
+
+            ml = (mode or "").lower()
+            if any(k in ml for k in ("decode", "ocr", "ingest")):
+                pin_ctx = get_global_llm_pool().pin_batch_model("lan_9", "richardyoung/olmocr2:7b-q8")
+            elif any(k in ml for k in ("qa", "package", "summar", "rationaliz")):
+                pin_ctx = get_global_llm_pool().pin_batch_model("lan_9", "gemma4:latest")
+            else:
+                pin_ctx = contextlib.nullcontext()
             try:
-                target_fn()
+                with pin_ctx:
+                    target_fn()
             except Exception as e:
                 self.log(f"ERROR: {e}")
                 with self.lock:
@@ -2674,15 +2685,22 @@ def api_get_page_markdown(book_id: str, pnum: int):
     }
 
 
+@app.get("/api/pool/status")
+def api_pool_status():
+    """Returns live ADR-017 Adaptive Model-Sticky LLM Worker Pool status (`lan_9`, `localhost`, `phone_a_friend`)."""
+    return {"ok": True, "pool": get_global_llm_pool().status()}
+
+
 @app.post("/api/chat")
 def api_rules_chat(req: RulesChatRequest):
     """Grounded multi-shot Rules & Campaign Chat under the 10-page context budget (5p rules + 4x1p slots + 1p sys/out)."""
     if not KB_PATH.exists():
         raise HTTPException(status_code=400, detail="Rules Knowledge Base not built yet. Run Rebuild Index in Studio first.")
-    cli = OllamaClient(req.ollama_url, timeout_s=240)
+    pool = get_global_llm_pool(lan_url=req.ollama_url, local_url=req.embed_url)
+    cli = PoolOllamaAdapter(pool, task_kind="chat_synthesis", priority=PRIORITY_INTERACTIVE)
     if not cli.is_reachable():
-        raise HTTPException(status_code=503, detail=f"LAN LLM server not reachable at {req.ollama_url}")
-    model = cli.resolve_model(req.model, ["gemma4:latest", "qwen2.5-coder:latest"])
+        raise HTTPException(status_code=503, detail=f"No LLM workers reachable (LAN={req.ollama_url}, local={req.embed_url})")
+    model = cli.resolve_model(req.model, ["gemma4:latest", "gemma3:12b", "qwen2.5-coder:latest"])
     kb = RulesKnowledgeBase(KB_PATH, embedder=get_cached_embedder(req.embed_url))
     try:
         return run_rules_chat_turn(

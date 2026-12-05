@@ -585,11 +585,16 @@ function renderChatFeed() {
       const rq = (m.meta.rewritten_query && m.meta.rewritten_query !== m.meta.orig_query)
         ? `<span class="meta-tag" title="Enriched/rewritten standalone search query">Search: "${esc(m.meta.rewritten_query)}"</span>`
         : "";
+      const wr = m.meta.stats?.worker_route || null;
+      const laneNames = { lan_9: "LAN .9", localhost: "Localhost", phone_a_friend: "Phone a Friend" };
+      const workerBadge = wr
+        ? `<span class="meta-tag ${wr.swap_avoided ? "tier1" : ""}" title="ADR-017 Adaptive Worker Pool (${esc(wr.reason || "")})">${esc(laneNames[wr.lane] || wr.lane)} &middot; ${esc(wr.model || "")}${wr.swap_avoided ? " (0 swap)" : ""}</span>`
+        : "";
       const timing = `<span class="meta-tag">${m.meta.stats?.elapsed_s || "?"}s &middot; ${m.meta.stats?.eval_tokens || 0} tok</span>`;
       const chips = (m.meta.sources || []).slice(0, 6).map(s =>
         `<button type="button" class="cite-chip" onclick="openPagePreview('${esc(s.book_id)}', ${s.pdf_page}, '${esc(s.label)}')">${esc(s.label)}</button>`
       ).join("");
-      metaHtml = `<div class="msg-meta">${modeBadge}${tierBadge}${strat}${rq}${timing}${chips}</div>`;
+      metaHtml = `<div class="msg-meta">${modeBadge}${tierBadge}${workerBadge}${strat}${rq}${timing}${chips}</div>`;
     }
     const bodyHtml = m.role === "assistant"
       ? `<div class="md-body">${renderChatMarkdown(m.content, m.meta?.sources || [])}</div>`
