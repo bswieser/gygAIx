@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>gygAIx — Pageless Manual Reader & Library</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+  <script src="/tools/latex_renderer.js"></script>
   <style>
     :root {
       --bg: #0f131a;
@@ -255,26 +258,29 @@
       }
 
       function inlineMd(text) {
-        // Keep intentional <sub> tags from provenance badges
-        let s = escHtml(text).replace(/&lt;sub&gt;/g, "<sub>").replace(/&lt;\/sub&gt;/g, "</sub>");
-        // Images ![alt](url)
-        s = s.replace(/!\[([^\]]*)\]\(([^\)]+)\)/g, (_, alt, url) => {
-          const resolved = resolveRel(url);
-          const src = resolved.startsWith("http") ? resolved : `/api/books/${encodeURIComponent(bookId)}/manual/${resolved}`;
-          return `<img src="${src}" alt="${alt}" loading="lazy" />`;
-        });
-        // Links [label](url)
-        s = s.replace(/\[([^\]]+)\]\(([^\)]+)\)/g, (_, label, url) => {
-          if (url.startsWith("#")) return `<a href="${url}">${label}</a>`;
-          if (/^https?:/i.test(url)) return `<a href="${url}" target="_blank" rel="noopener">${label}</a>`;
-          const [fpart, anchor] = url.split("#");
-          const resolved = resolveRel(fpart || currentFile);
-          return `<a href="#" data-manual-file="${escHtml(resolved)}" data-anchor="${escHtml(anchor || "")}">${label}</a>`;
-        });
-        s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
-        s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-        s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-        return s;
+        const _run = (srcText) => {
+          // Keep intentional <sub> tags from provenance badges
+          let s = escHtml(srcText).replace(/&lt;sub&gt;/g, "<sub>").replace(/&lt;\/sub&gt;/g, "</sub>");
+          // Images ![alt](url)
+          s = s.replace(/!\[([^\]]*)\]\(([^\)]+)\)/g, (_, alt, url) => {
+            const resolved = resolveRel(url);
+            const src = resolved.startsWith("http") ? resolved : `/api/books/${encodeURIComponent(bookId)}/manual/${resolved}`;
+            return `<img src="${src}" alt="${alt}" loading="lazy" />`;
+          });
+          // Links [label](url)
+          s = s.replace(/\[([^\]]+)\]\(([^\)]+)\)/g, (_, label, url) => {
+            if (url.startsWith("#")) return `<a href="${url}">${label}</a>`;
+            if (/^https?:/i.test(url)) return `<a href="${url}" target="_blank" rel="noopener">${label}</a>`;
+            const [fpart, anchor] = url.split("#");
+            const resolved = resolveRel(fpart || currentFile);
+            return `<a href="#" data-manual-file="${escHtml(resolved)}" data-anchor="${escHtml(anchor || "")}">${label}</a>`;
+          });
+          s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+          s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+          s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+          return s;
+        };
+        return window.gygRenderInlineWithMath ? window.gygRenderInlineWithMath(text, _run) : _run(text);
       }
 
       for (const raw of lines) {

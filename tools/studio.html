@@ -4,6 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>D&D Book Ingestion Studio</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+<script src="/tools/latex_renderer.js"></script>
 <style>
   :root {
     --bg: #0b0f19;
@@ -1983,7 +1986,7 @@ function simpleMarkdownToHtml(md, bookId) {
           if (trimmed.startsWith("——") || trimmed.startsWith("-- ")) padStyle = ` style="padding-left:32px;"`;
           else if (trimmed.startsWith("— ") || trimmed.startsWith("↳ ") || /^\s{3,}/.test(rc)) padStyle = ` style="padding-left:18px;"`;
         }
-        return `<${tag}${padStyle}>${esc(trimmed)}</${tag}>`;
+        return `<${tag}${padStyle}>${inlineMd(trimmed)}</${tag}>`;
       }).join("") + "</tr>";
     });
     html += "</table>";
@@ -2064,9 +2067,10 @@ function simpleMarkdownToHtml(md, bookId) {
 }
 function esc(s) { return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
 function inlineMd(s) {
-  return esc(s)
+  const _run = (src) => esc(src)
     .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
     .replace(/\*(.+?)\*/g, "<em>$1</em>");
+  return window.gygRenderInlineWithMath ? window.gygRenderInlineWithMath(s, _run) : _run(s);
 }
 
 let _dragBlockId = null;

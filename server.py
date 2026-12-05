@@ -84,6 +84,7 @@ READER_HTML = ROOT / "tools" / "reader.html"
 GRAPH_2D_HTML = ROOT / "tools" / "graph_2d.html"
 GRAPH_3D_HTML = ROOT / "tools" / "graph_3d.html"
 CHAT_HTML = ROOT / "tools" / "chat.html"
+LATEX_JS = ROOT / "tools" / "latex_renderer.js"
 KB_PATH = KNOWLEDGE_DIR / "dnd_rules.db"
 IFTTT_RULES_PATH = KNOWLEDGE_DIR / "ifttt_rules.json"
 DEFAULT_VLM_URL = "http://192.168.0.9:11434"
@@ -2683,6 +2684,13 @@ def api_get_page_markdown(book_id: str, pnum: int):
         "studio_url": f"/?book={book_id}&page={pnum}",
         "reader_url": f"/reader?book={book_id}",
     }
+
+
+@app.get("/tools/latex_renderer.js")
+def serve_latex_renderer_js():
+    if not LATEX_JS.exists():
+        raise HTTPException(status_code=404, detail="latex_renderer.js not found")
+    return FileResponse(LATEX_JS, media_type="application/javascript")
 
 
 @app.get("/api/pool/status")

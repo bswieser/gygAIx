@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>gygAIx — Rules &amp; DM Chat</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+  <script src="/tools/latex_renderer.js"></script>
   <style>
     :root {
       --bg: #0f131a;
@@ -433,21 +436,24 @@ function renderChatMarkdown(md, sources = []) {
   });
 
   function inline(text) {
-    let s = esc(text);
-    // Images ![alt](assets/...)
-    s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, url) => `<img src="${url}" alt="${alt}" loading="lazy">`);
-    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
-    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-    // Turn [BOOK p. N] citations into clickable preview chips
-    s = s.replace(/\[([A-Za-z0-9_-]{2,12})\s+p\.?\s*(\d+)\]/g, (full, bk, pno) => {
-      const key = `${bk.toUpperCase()}:${pno}`;
-      const hit = srcByPrinted[key];
-      const bookId = hit ? hit.book_id : bk.toLowerCase();
-      const pdfP = hit ? hit.pdf_page : pno;
-      return `<button type="button" class="cite-chip" onclick="openPagePreview('${esc(bookId)}', ${Number(pdfP)}, '${esc(bk.toUpperCase())} p. ${esc(pno)}')">${esc(bk.toUpperCase())} p. ${esc(pno)}</button>`;
-    });
-    return s;
+    const _runInline = (srcText) => {
+      let s = esc(srcText);
+      // Images ![alt](assets/...)
+      s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, url) => `<img src="${url}" alt="${alt}" loading="lazy">`);
+      s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+      s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+      // Turn [BOOK p. N] citations into clickable preview chips
+      s = s.replace(/\[([A-Za-z0-9_-]{2,12})\s+p\.?\s*(\d+)\]/g, (full, bk, pno) => {
+        const key = `${bk.toUpperCase()}:${pno}`;
+        const hit = srcByPrinted[key];
+        const bookId = hit ? hit.book_id : bk.toLowerCase();
+        const pdfP = hit ? hit.pdf_page : pno;
+        return `<button type="button" class="cite-chip" onclick="openPagePreview('${esc(bookId)}', ${Number(pdfP)}, '${esc(bk.toUpperCase())} p. ${esc(pno)}')">${esc(bk.toUpperCase())} p. ${esc(pno)}</button>`;
+      });
+      return s;
+    };
+    return window.gygRenderInlineWithMath ? window.gygRenderInlineWithMath(text, _runInline) : _runInline(text);
   }
 
   const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
