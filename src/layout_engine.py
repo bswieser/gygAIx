@@ -275,11 +275,13 @@ class HybridLayoutEngine:
         body_block_objs: list[Block] = []
         for node in body_nodes:
             b_body = node["bbox"]
-            # Prune tiny noise specks or 1-5px margin slivers
+            # Prune tiny noise specks or 1-5px margin slivers (preserve narrow bold single-letter
+            # alphabetical index dividers like "B", "I", "J", "L", "P" tagged as `header`!)
             nw, nh = b_body[2] - b_body[0], b_body[3] - b_body[1]
-            if nw < 6 or nh < 5 or (nw * nh < 100 and node["role"] != "caption"):
+            is_alpha_hdr = node["role"] == "header" and nw >= 4 and nh >= 8 and (nw * nh) >= 40
+            if not is_alpha_hdr and (nw < 6 or nh < 5 or (nw * nh < 100 and node["role"] != "caption")):
                 continue
-            if (b_body[0] <= 2 or b_body[2] >= bw - 2) and nw < bw * 0.015:
+            if not is_alpha_hdr and (b_body[0] <= 2 or b_body[2] >= bw - 2) and nw < bw * 0.015:
                 continue
 
             b_work = body_to_work(b_body)
@@ -1398,10 +1400,16 @@ class HybridLayoutEngine:
         bw, bh = x2 - x1, y2 - y1
         cx = 0.5 * (x1 + x2) / float(max(1, page_w))
 
-        # Centered short title (e.g., AFTERWORD) or compact single-line heading (not wide prose line!)
+        # Centered short title (e.g., AFTERWORD), compact single-line heading, OR bold single-letter
+        # alphabetical section divider (e.g. "A", "B", "C", "I", "L", "O" in a Back Index or Glossary!)
         is_centered_title = (0.38 <= cx <= 0.62 and bw < page_w * 0.35 and bh <= int(page_h * 0.025))
         is_compact_header = (bh <= int(page_h * 0.021) and int(page_w * 0.05) <= bw <= int(page_w * 0.42))
-        if is_centered_title or is_compact_header:
+        is_single_letter_header = (
+            4 <= bw <= int(page_w * 0.032)
+            and 8 <= bh <= int(page_h * 0.022)
+            and density >= 0.25
+        )
+        if is_centered_title or is_compact_header or is_single_letter_header:
             return "header"
 
         # Very dense non-text graphic fallback — NEVER misclassify a uniform light-grey shaded table band as `illustration`!

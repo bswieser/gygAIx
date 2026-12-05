@@ -176,6 +176,36 @@ class TestContentAgnosticBlockNormalizer(unittest.TestCase):
         self.assertTrue(b_shift["content"].startswith("| Dice Score | Role | Tier |"))
         self.assertIn("| 01-50 | scout | 1-4 |", b_shift["content"])
 
+        # 8. Single-space numeric-range table (`01-50 ...`, `51-75 ...`) -> GFM pipe table!
+        b_1sp = {
+            "id": "p-30:b16",
+            "role": "table",
+            "content": "01-50 skill tier A\n51-75 skill tier B\n76-90 skill tier C\n91-00 skill tier D",
+        }
+        self.assertTrue(normalize_decoded_block(b_1sp))
+        self.assertTrue(b_1sp["content"].startswith("| # | Result |"))
+        self.assertIn("| 01-50 | skill tier A |", b_1sp["content"])
+        self.assertIn("| 91-00 | skill tier D |", b_1sp["content"])
+
+        # 9. Dot-leader Back Index / TOC block (paragraph OR misclassified table) -> nested Markdown list!
+        b_idx = {
+            "id": "p-231:b6",
+            "role": "paragraph",
+            "content": (
+                "Abilities\n"
+                "    Character Abilities .................................... 15; 9-13\n"
+                "    Generation of .......................................... 11, 100\n"
+                "Acid ....................................................... 64-65\n"
+                "See also Alchemy"
+            ),
+        }
+        self.assertTrue(normalize_decoded_block(b_idx))
+        self.assertEqual(b_idx["role"], "list")
+        self.assertIn("- Abilities", b_idx["content"])
+        self.assertIn("  - Character Abilities — 15; 9-13", b_idx["content"])
+        self.assertIn("- Acid — 64-65", b_idx["content"])
+        self.assertIn("  - See also Alchemy", b_idx["content"])
+
 
 class TestFactoid5W1HAndHeatRetriever(unittest.TestCase):
     def test_extract_factoid_5w1h_edges_from_properties_and_breadcrumbs(self):

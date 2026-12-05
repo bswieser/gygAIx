@@ -611,13 +611,39 @@ class DivideAndConquerDecoder:
         hi_h = max(1, hi_bbox[3] - hi_bbox[1])
         hi_area = hi_w * hi_h
 
+        # Tiny single-glyph section divider guard (e.g., bold single letters "A"-"Z" in an Index/Glossary!):
+        # Always upscale tiny crops and use a literal 1-3 char prompt so VLMs NEVER hallucinate fiction!
+        if hi_w <= 90 and hi_h <= 75 and role in ("header", "paragraph", "note_or_legend", "caption"):
+            crop = crop_block_highres(
+                highres_img, hi_bbox, orientation_deg=orient, padding=20, max_dim=400, upscale_min_dim=140
+            )
+            if not self.online:
+                return {"content": "", "self_corrected": False}
+            glyph_prompt = (
+                "Read ONLY the single printed letter, number, or tiny 1-3 character label visible in this cropped image. "
+                "Output ONLY the exact visible character(s) (e.g. A, B, M, O) with NO explanation, NO extra words, and NO extra lines."
+            )
+            txt = self.client.chat(
+                self.vision_model,
+                glyph_prompt,
+                images_b64=[pil_to_b64(crop)],
+                num_predict=16,
+                think=False,
+            )
+            cleaned = self._clean_ocr_response(txt).splitlines()[0].strip() if self._clean_ocr_response(txt) else ""
+            # Strip markdown bold wrappers if any and cap to short glyph
+            cleaned_plain = cleaned.strip("*# ").strip()
+            if cleaned_plain and len(cleaned_plain) <= 6:
+                cleaned = f"**{cleaned_plain}**" if len(cleaned_plain) == 1 and cleaned_plain.isalpha() else cleaned_plain
+            return {"content": cleaned, "self_corrected": False}
+
         full_crop = crop_block_highres(
             highres_img,
             hi_bbox,
             orientation_deg=orient,
             padding=self.cfg.crop_padding_px,
             max_dim=3400 if hi_h > 1100 else self.cfg.max_crop_dim,
-            upscale_min_dim=110 if role in ("header", "caption", "footnote") else 0,
+            upscale_min_dim=110 if (role in ("header", "caption", "footnote") or min(hi_w, hi_h) < 90) else 0,
         )
         indent_prof = detect_crop_indentation_profile(full_crop)
         prose_slices = (

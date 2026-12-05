@@ -552,6 +552,78 @@ class TestStudioServerAPI(unittest.TestCase):
                 self.assertEqual(r2.json()["skipped_count"], 3)
                 self.assertEqual(decoded_ids, [])
 
+    def test_save_layout_single_role_change_does_not_flag_untouched_blocks_from_highres_rounding(self):
+        """
+        Regression test for DMG p-19 bug: changing 1 block's role when OpenCV's `highres_bbox`
+        differs by 1-3px from `bbox * (highres_width / source_width)` must ONLY flag that
+        1 changed block as `needs_reocr`, NEVER the untouched blocks!
+        """
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            bdir = ws / "dmg"
+            (bdir / "layouts").mkdir(parents=True)
+            (bdir / "pages_decoded").mkdir(parents=True)
+            # Deliberately give OpenCV highres_bbox a 2px offset vs naive `bbox * (2381/758)`
+            orig_hi_1 = [33, 143, 535, 175]
+            orig_hi_2 = [33, 222, 535, 315]
+            layout_doc = {
+                "page_metadata": {
+                    "page_id": "p-19",
+                    "source_width": 758,
+                    "source_height": 1024,
+                    "highres_width": 2381,
+                    "highres_height": 3216,
+                    "work_width": 800,
+                    "work_height": 1081,
+                    "body_rotation_deg": 0,
+                },
+                "blocks": [
+                    {"id": "block_1", "role": "paragraph", "reading_order": 1, "bbox": [10, 45, 170, 55], "meta": {"highres_bbox": orig_hi_1}},
+                    {"id": "block_2", "role": "paragraph", "reading_order": 2, "bbox": [10, 70, 170, 100], "meta": {"highres_bbox": orig_hi_2}},
+                ],
+            }
+            dec_doc = {
+                "page_id": "p-19",
+                "pdf_page": 19,
+                "printed_page": 18,
+                "blocks": [
+                    {"id": "p-19:block_1", "role": "paragraph", "reading_order": 1, "bbox": [10, 45, 170, 55], "highres_bbox": orig_hi_1, "content": "Untouched paragraph.", "needs_reocr": False},
+                    {"id": "p-19:block_2", "role": "paragraph", "reading_order": 2, "bbox": [10, 70, 170, 100], "highres_bbox": orig_hi_2, "content": "Will become list.", "needs_reocr": False},
+                ],
+            }
+            (bdir / "layouts" / "layout_p-19.json").write_text(json.dumps(layout_doc), encoding="utf-8")
+            (bdir / "pages_decoded" / "decoded_p-19.json").write_text(json.dumps(dec_doc), encoding="utf-8")
+
+            with patch.object(server, "WORKSPACE_DIR", ws):
+                # Change ONLY block_2 role: paragraph -> list
+                r = self.client.put(
+                    "/api/books/dmg/page/19/layout",
+                    json={
+                        "blocks": [
+                            {"id": "block_1", "role": "paragraph", "reading_order": 1, "bbox": [10, 45, 170, 55]},
+                            {"id": "block_2", "role": "list", "reading_order": 2, "bbox": [10, 70, 170, 100]},
+                        ]
+                    },
+                )
+                self.assertEqual(r.status_code, 200)
+                saved_dec = json.loads((bdir / "pages_decoded" / "decoded_p-19.json").read_text(encoding="utf-8"))
+                blks = {b["id"]: b for b in saved_dec["blocks"]}
+                self.assertFalse(blks["p-19:block_1"]["needs_reocr"])  # Untouched block stays clean!
+                self.assertTrue(blks["p-19:block_2"]["needs_reocr"])   # Only the retagged block flagged!
+
+                # Dismiss re-OCR for block_2 (keeping its new `list` role & existing text!)
+                rc = self.client.post(
+                    "/api/books/dmg/page/19/clear-reocr",
+                    json={"block_ids": ["block_2"]},
+                )
+                self.assertEqual(rc.status_code, 200)
+                self.assertEqual(rc.json()["cleared_count"], 1)
+                after = {b["id"]: b for b in rc.json()["decoded"]["blocks"]}
+                self.assertFalse(after["p-19:block_2"]["needs_reocr"])
+                self.assertEqual(after["p-19:block_2"]["role"], "list")
+                self.assertEqual(after["p-19:block_2"]["content"], "Will become list.")
+                self.assertFalse(rc.json()["decoded"]["layout_dirty"])
+
 
 if __name__ == "__main__":
     unittest.main()

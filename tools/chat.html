@@ -443,8 +443,8 @@ function renderChatMarkdown(md, sources = []) {
       // Images ![alt](assets/...)
       s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, url) => `<img src="${url}" alt="${alt}" loading="lazy">`);
       s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
-      s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-      s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+      s = s.replace(/(^|[^*])\*\*([^\s*](?:[^*]*?[^\s*])?)\*\*(?!\*)/g, "$1<strong>$2</strong>");
+      s = s.replace(/(^|[^*])\*([^\s*](?:[^*]*?[^\s*])?)\*(?!\*)/g, "$1<em>$2</em>");
       // Turn [BOOK p. N] citations into clickable preview chips
       s = s.replace(/\[([A-Za-z0-9_-]{2,12})\s+p\.?\s*(\d+)\]/g, (full, bk, pno) => {
         const key = `${bk.toUpperCase()}:${pno}`;

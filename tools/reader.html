@@ -278,8 +278,8 @@
             return `<a href="#" data-manual-file="${escHtml(resolved)}" data-anchor="${escHtml(anchor || "")}">${label}</a>`;
           });
           s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
-          s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-          s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+          s = s.replace(/(^|[^*])\*\*([^\s*](?:[^*]*?[^\s*])?)\*\*(?!\*)/g, "$1<strong>$2</strong>");
+          s = s.replace(/(^|[^*])\*([^\s*](?:[^*]*?[^\s*])?)\*(?!\*)/g, "$1<em>$2</em>");
           return s;
         };
         return window.gygRenderInlineWithMath ? window.gygRenderInlineWithMath(text, _run) : _run(text);

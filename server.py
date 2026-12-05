@@ -554,6 +554,10 @@ class MergeTableBlocksRequest(BaseModel):
     block_ids: list[str]
 
 
+class ClearReocrRequest(BaseModel):
+    block_ids: Optional[list[str]] = None  # None/empty = dismiss all pending re-OCR blocks on page
+
+
 class JobStartRequest(BaseModel):
     book_id: str
     mode: str = "decode_range"  # layout_only | refresh_unedited_layouts | visual_audit | decode_range | autorun
@@ -1297,11 +1301,18 @@ def _block_role_content_mismatch(role: str, prev: Optional[dict[str, Any]]) -> b
     if role in ("paragraph", "list", "header", "caption", "footnote", "note_or_legend"):
         return content.startswith("![") and "assets/" in content
     if role == "table":
-        # Normalized Name-Value `property_list` blocks (`structured_kv`) are intentionally non-pipe!
-        if prev.get("structured_kv") or prev.get("role") == "property_list":
+        # Normalized Name-Value `property_list` blocks (`structured_kv`) or explicitly dismissed blocks are intentionally non-pipe!
+        if prev.get("structured_kv") or prev.get("role") == "property_list" or prev.get("reocr_suppressed"):
             return False
         return "|" not in content
     return False
+
+
+def _highres_bbox_changed(prev_hi: Any, new_hi: Any, tol_px: int = 4) -> bool:
+    """Returns True only when a highres bbox shifted beyond sub-pixel scale rounding tolerance."""
+    if not isinstance(prev_hi, list) or not isinstance(new_hi, list) or len(prev_hi) != 4 or len(new_hi) != 4:
+        return prev_hi != new_hi
+    return any(abs(int(a) - int(b)) > tol_px for a, b in zip(prev_hi, new_hi))
 
 
 def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest, record_telemetry: bool = True):
@@ -1309,7 +1320,8 @@ def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest, record_
     pid = f"p-{pnum}"
     lpath = dirs["layouts"] / f"layout_{pid}.json"
     layout = ensure_page_layout(book_id, pnum, force=False)
-    old_layout_snap = json.loads(json.dumps(layout)) if record_telemetry else None
+    old_layout_snap = json.loads(json.dumps(layout))
+    old_layout_by_id = {b["id"]: b for b in old_layout_snap.get("blocks", []) if b.get("id")}
 
     meta = layout["page_metadata"]
     sx_hi = meta["highres_width"] / float(max(1, meta["source_width"]))
@@ -1319,25 +1331,38 @@ def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest, record_
 
     cleaned_blocks = []
     for idx, b in enumerate(req.blocks):
+        bid = b.get("id") or f"block_custom_{idx + 1}"
         bbox = [int(round(v)) for v in b["bbox"]]
         role = b.get("role", "paragraph")
-        hi_bbox = [
-            int(round(bbox[0] * sx_hi)),
-            int(round(bbox[1] * sy_hi)),
-            int(round(bbox[2] * sx_hi)),
-            int(round(bbox[3] * sy_hi)),
-        ]
-        wk_bbox = [
-            int(round(bbox[0] * sx_wk)),
-            int(round(bbox[1] * sy_wk)),
-            int(round(bbox[2] * sx_wk)),
-            int(round(bbox[3] * sy_wk)),
-        ]
+        old_lb = old_layout_by_id.get(bid)
+        # Preserve exact existing highres_bbox & work_bbox when the block's bbox did NOT move/resize
+        # (prevents 1-3px integer-scaling drift from falsely flagging untouched blocks as `needs_reocr`!)
+        if old_lb and old_lb.get("bbox") == bbox and (old_lb.get("meta") or {}).get("highres_bbox"):
+            hi_bbox = list(old_lb["meta"]["highres_bbox"])
+            wk_bbox = list(old_lb.get("work_bbox") or [
+                int(round(bbox[0] * sx_wk)),
+                int(round(bbox[1] * sy_wk)),
+                int(round(bbox[2] * sx_wk)),
+                int(round(bbox[3] * sy_wk)),
+            ])
+        else:
+            hi_bbox = [
+                int(round(bbox[0] * sx_hi)),
+                int(round(bbox[1] * sy_hi)),
+                int(round(bbox[2] * sx_hi)),
+                int(round(bbox[3] * sy_hi)),
+            ]
+            wk_bbox = [
+                int(round(bbox[0] * sx_wk)),
+                int(round(bbox[1] * sy_wk)),
+                int(round(bbox[2] * sx_wk)),
+                int(round(bbox[3] * sy_wk)),
+            ]
         bmeta = dict(b.get("meta") or {})
         bmeta["highres_bbox"] = hi_bbox
         cleaned_blocks.append(
             {
-                "id": b.get("id") or f"block_custom_{idx + 1}",
+                "id": bid,
                 "role": role,
                 "bbox": bbox,
                 "work_bbox": wk_bbox,
@@ -1389,14 +1414,17 @@ def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest, record_
             prev = old_by_id.get(lb["id"])
             is_new_or_empty = not prev or not (prev.get("content") or "").strip()
             bbox_changed = bool(prev) and (
-                prev.get("bbox") != lb["bbox"] or prev.get("highres_bbox") != lb["meta"]["highres_bbox"]
+                prev.get("bbox") != lb["bbox"]
+                or _highres_bbox_changed(prev.get("highres_bbox"), lb["meta"]["highres_bbox"])
             )
             role_changed = bool(prev) and (prev.get("role") != lb["role"]) and not (
                 lb["role"] == "illustration" and prev.get("role") in ("diagram", "map")
             )
             orient_changed = bool(prev) and ((prev.get("orientation_deg") or 0) != (lb.get("orientation_deg") or 0))
-            content_mismatch = _block_role_content_mismatch(lb["role"], prev)
-            needs_reocr = bool((prev or {}).get("needs_reocr")) or is_new_or_empty or bbox_changed or role_changed or orient_changed or content_mismatch
+            real_edit = is_new_or_empty or bbox_changed or role_changed or orient_changed
+            suppressed = False if real_edit else bool((prev or {}).get("reocr_suppressed"))
+            content_mismatch = False if suppressed else _block_role_content_mismatch(lb["role"], prev)
+            needs_reocr = bool((prev or {}).get("needs_reocr")) or real_edit or content_mismatch
             if needs_reocr:
                 any_needs_reocr = True
             new_dec_blocks.append(
@@ -1410,6 +1438,7 @@ def _save_layout_locked(book_id: str, pnum: int, req: LayoutSaveRequest, record_
                     "orientation_deg": lb["orientation_deg"],
                     "content": (prev or {}).get("content", ""),
                     "needs_reocr": needs_reocr,
+                    "reocr_suppressed": suppressed,
                 }
             )
         new_order = [lb["id"] for lb in body_blks]
@@ -1621,7 +1650,8 @@ def api_decode_page_or_block(book_id: str, pnum: int, req: DecodeRequest):
             prev = prev_by_id.get(lb["id"])
             is_missing = not prev or not (prev.get("content") or "").strip()
             geom_diff = bool(prev) and (
-                prev.get("bbox") != lb["bbox"] or prev.get("highres_bbox") != lb["meta"]["highres_bbox"]
+                prev.get("bbox") != lb["bbox"]
+                or _highres_bbox_changed(prev.get("highres_bbox"), lb["meta"]["highres_bbox"])
             )
             role_diff = bool(prev) and (prev.get("role") != lb["role"]) and not (
                 lb["role"] == "illustration" and prev.get("role") in ("diagram", "map")
@@ -1778,6 +1808,49 @@ def api_set_review_status(book_id: str, pnum: int, req: ReviewStatusRequest):
         rstate[pid] = cur
         save_review_state(book_id, rstate)
     return {"ok": True, "page_id": pid, "review": cur}
+
+
+@app.post("/api/books/{book_id}/page/{pnum}/clear-reocr")
+def api_clear_reocr_queue(book_id: str, pnum: int, req: ClearReocrRequest):
+    """
+    Dismisses/cancels pending `needs_reocr` flags for specific block(s) or the whole page
+    (syncing each dismissed block's role/bbox/orientation from layout into decoded JSON so
+    changing a block's type or nudging a box does NOT force an unwanted re-OCR!).
+    """
+    dirs = get_book_dirs(book_id)
+    pid = f"p-{pnum}"
+    dpath = dirs["decoded"] / f"decoded_{pid}.json"
+    if not dpath.exists():
+        raise HTTPException(status_code=404, detail="Page has not been decoded yet")
+    layout = ensure_page_layout(book_id, pnum, force=False)
+    layout_by_short = {b["id"]: b for b in layout.get("blocks", []) if b.get("id")}
+    target_shorts = {bid.split(":")[-1] for bid in (req.block_ids or []) if bid}
+
+    cleared = 0
+    with get_page_lock(book_id, pnum):
+        page_doc = json.loads(dpath.read_text(encoding="utf-8"))
+        for b in page_doc.get("blocks", []):
+            sid = b["id"].split(":")[-1]
+            if target_shorts and sid not in target_shorts:
+                continue
+            lb = layout_by_short.get(sid)
+            if lb:
+                b["role"] = lb["role"]
+                b["bbox"] = lb["bbox"]
+                b["highres_bbox"] = lb["meta"]["highres_bbox"]
+                b["orientation_deg"] = lb.get("orientation_deg", 0)
+            b["needs_reocr"] = False
+            b["reocr_suppressed"] = True
+            cleared += 1
+        page_doc["layout_dirty"] = any(b.get("needs_reocr") for b in page_doc.get("blocks", []))
+        _atomic_write_json(dpath, page_doc)
+    JOBS.log(f"Dismissed {cleared} pending re-OCR block(s) on {pid} (kept existing text).")
+    return {
+        "ok": True,
+        "cleared_count": cleared,
+        "decoded": page_doc,
+        "markdown": render_page_markdown(page_doc),
+    }
 
 
 @app.put("/api/books/{book_id}/page/{pnum}/content")

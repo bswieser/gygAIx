@@ -174,6 +174,64 @@ def _try_convert_stacked_stanza_kv(text: str) -> tuple[str, dict[str, str]] | No
     return _format_kv_markdown(pairs), kv_dict
 
 
+_DOT_LEADER_RE = re.compile(r"(?:\s*\.{4,}\s*|\s*(?:\.\s+){3,}\.?\s*)")
+_INDEX_PIPE_SEP_RE = re.compile(r"^\|\s*[-:]+\s*(?:\|\s*[-:]+\s*)*\|$")
+
+
+def _try_convert_dot_leader_list(text: str) -> str | None:
+    """
+    Content-agnostic Back-of-Book Index & Table-of-Contents dot-leader normalizer:
+    Converts raw dot-leader blocks (`Entry ............ 15; 9-13`, with indented sub-entries
+    and `See also ...` lines — even when misclassified as a paragraph or 1/2-col pipe table!)
+    into clean nested Markdown lists (`- Entry — 15; 9-13` / `  - Sub-entry — 11, 100`).
+    """
+    raw_lines = [ln.rstrip() for ln in (text or "").splitlines() if ln.strip()]
+    if len(raw_lines) < 3:
+        return None
+    dot_hits = sum(1 for ln in raw_lines if _DOT_LEADER_RE.search(ln))
+    if dot_hits < 3 and not (dot_hits >= 2 and dot_hits / float(len(raw_lines)) >= 0.50):
+        return None
+
+    out_lines: list[str] = []
+    for raw in raw_lines:
+        st = raw.strip()
+        if _INDEX_PIPE_SEP_RE.match(st):
+            continue
+        # Preserve original indentation before stripping any table pipes
+        lead_spaces = len(raw.replace("\t", "    ")) - len(raw.replace("\t", "    ").lstrip(" "))
+        line_body = st
+        if line_body.startswith("|") and line_body.endswith("|"):
+            cells = [c.strip() for c in line_body.strip("|").split("|") if c.strip()]
+            line_body = " — ".join(cells) if len(cells) > 1 else (cells[0] if cells else "")
+            if not line_body:
+                continue
+        # Strip any pre-existing bullet marker so we emit uniform `- ` markers
+        had_sub_bullet = False
+        if re.match(r"^[-*•]\s+", line_body):
+            line_body = re.sub(r"^[-*•]\s+", "", line_body).strip()
+            had_sub_bullet = lead_spaces >= 2
+        # Replace dot-leader run with clean ` — ` separator (or strip if trailing)
+        if _DOT_LEADER_RE.search(line_body):
+            parts = _DOT_LEADER_RE.split(line_body, maxsplit=1)
+            lhs = parts[0].strip(" .")
+            rhs = parts[1].strip() if len(parts) > 1 else ""
+            line_body = f"{lhs} — {rhs}" if (lhs and rhs) else (lhs or rhs)
+        if not line_body:
+            continue
+
+        # Indentation hierarchy: indented sub-entries & `See also ...` nest cleanly under parent
+        is_see_also = bool(re.match(r"^(?:\*{0,2})See\s+also\b", line_body, re.I))
+        if lead_spaces >= 6:
+            indent = "    "
+        elif lead_spaces >= 2 or had_sub_bullet or (is_see_also and out_lines):
+            indent = "  "
+        else:
+            indent = ""
+        out_lines.append(f"{indent}- {line_body}")
+
+    return "\n".join(out_lines) if len(out_lines) >= 2 else None
+
+
 def _try_convert_single_col_enum_list(text: str) -> str | None:
     """
     Demotes a non-pipe `table` that is actually a pure single-column enumeration of short
@@ -263,6 +321,25 @@ def _try_convert_space_aligned_table(text: str) -> str | None:
         data = ["| " + " | ".join(r) + " |" for r in data_rows]
         tbl_md = "\n".join([hdr, sep] + data)
         return f"**{title_prefix}**\n\n{tbl_md}" if emit_title else tbl_md
+
+    # Fallback for 1-space numeric-range tables (`01-50 skill level...`, `51-75 ...`, `76-90 ...`, `91-00 ...`)
+    range_re = re.compile(r"^\s*(\d{1,3}\s*[-–—]\s*\d{1,3})\s+(\S.+?)\s*$")
+    title_prefix = ""
+    body_lines = lines
+    if not range_re.match(lines[0]) and len(lines) >= 4:
+        title_prefix = lines[0].strip(" *#:")
+        body_lines = lines[1:]
+    range_rows: list[tuple[str, str]] = []
+    for ln in body_lines:
+        mr = range_re.match(ln)
+        if mr:
+            range_rows.append((mr.group(1).strip(), mr.group(2).strip()))
+    if len(range_rows) >= 3 and len(range_rows) / float(len(body_lines)) >= 0.75:
+        h2 = title_prefix if title_prefix else "Result"
+        hdr = f"| # | {h2} |"
+        sep = "| --- | --- |"
+        data = [f"| {k} | {v} |" for k, v in range_rows]
+        return "\n".join([hdr, sep] + data)
 
     return None
 
@@ -481,6 +558,15 @@ def normalize_decoded_block(blk: dict[str, Any]) -> bool:
             content = norm_tbl
             blk["content"] = norm_tbl
             cleaned_orphan = True
+
+    # 0c. Back-of-Book Index / Front TOC Dot-Leader List Normalizer (strips `......` noise & preserves indent!)
+    if role in ("paragraph", "table", "note_or_legend", "list"):
+        dot_list = _try_convert_dot_leader_list(content)
+        if dot_list and (role != "list" or dot_list != content):
+            blk["role"] = "list"
+            blk["content"] = dot_list
+            blk.pop("structured_table", None)
+            return True
 
     # 1. Key-Value Property List (from misclassified `table` OR raw multi-line KV blocks)
     if role in ("table", "paragraph", "list"):

@@ -390,6 +390,7 @@
         <span id="canonicalBadge" class="tag verified" style="display:none;background:#065f46;color:#a7f3d0;" title="Manual Raw MD is locked as Canonical source for 768-d Search, Tables & Reader">CANONICAL MD</span>
         <span id="polishBadge" class="tag decoded" style="display:none;">POLISHED</span>
         <button id="btnDecodeChanged" class="active-mode" title="Re-OCR ONLY new, undecoded, moved/resized, or role-changed blocks (keeps unchanged blocks & your saved layout)">Decode Changed</button>
+        <button id="btnPendingQueue" style="display:none;background:#451a03;border-color:#d97706;color:#fde68a;" onclick="togglePendingReocrBanner()" title="Inspect pending re-OCR blocks and dismiss/skip any you don't want to re-decode">Queue (0)</button>
         <button id="btnDecodePage" class="primary" title="Re-OCR ALL blocks on this page using your current saved layout (never resets your layout boxes)">Decode Page</button>
         <button id="btnRationalizePage" class="warn" title="Ask the Rationalization Agent: 'Does this page layout, reading order, and Markdown make sense?' Proposes confirmable fixes without auto-clobbering.">Rationalize</button>
         <button id="btnPolishPage" title="Fast text-only LLM pass to normalize headings, TOC lists, & table alignment (with safety guards)">Polish MD</button>
@@ -408,6 +409,7 @@
       <button class="tab" data-tab="search">768-d Rule Search</button>
     </div>
 
+    <div id="pendingReocrBanner" style="display:none;padding:8px 12px;border-bottom:1px solid #92400e;background:#1c1408;font-size:11.5px;flex-shrink:0;max-height:210px;overflow-y:auto;"></div>
     <div id="rationalizeBanner" style="display:none;padding:9px 12px;border-bottom:1px solid var(--border);background:#131b2e;font-size:12px;flex-shrink:0;max-height:240px;overflow-y:auto;"></div>
 
     <div class="tab-body sel" id="tab-rendered">
@@ -1794,27 +1796,140 @@ async function saveLayoutEdits() {
   }
 }
 
-function isBlockNeedingReocr(lb, db) {
-  if (!db || !(db.content || "").trim()) return true;
-  if (db.needs_reocr) return true;
-  if (Array.isArray(lb.bbox) && Array.isArray(db.bbox) && lb.bbox.some((v, i) => v !== db.bbox[i])) return true;
-  if (db.role !== lb.role && !(lb.role === "illustration" && ["diagram", "map"].includes(db.role))) return true;
-  if ((db.orientation_deg || 0) !== (lb.orientation_deg || 0)) return true;
+function getBlockReocrReason(lb, db) {
+  if (!db || !(db.content || "").trim()) return "new / empty";
+  if (db.needs_reocr) return "flagged";
+  if (Array.isArray(lb.bbox) && Array.isArray(db.bbox) && lb.bbox.some((v, i) => v !== db.bbox[i])) return "moved / resized";
+  if (db.role !== lb.role && !(lb.role === "illustration" && ["diagram", "map"].includes(db.role))) {
+    return `role: ${db.role || "?"} → ${lb.role}`;
+  }
+  if ((db.orientation_deg || 0) !== (lb.orientation_deg || 0)) return "rotated";
+  if (db.reocr_suppressed) return null;
   const c = (db.content || "").trim();
-  if (["illustration", "diagram", "map"].includes(lb.role) && (!db.asset_path || !c.includes("assets/"))) return true;
-  if (["paragraph", "list", "header", "caption", "footnote", "note_or_legend"].includes(lb.role) && c.startsWith("![") && c.includes("assets/")) return true;
-  if (lb.role === "table" && !c.includes("|")) return true;
-  return false;
+  if (["illustration", "diagram", "map"].includes(lb.role) && (!db.asset_path || !c.includes("assets/"))) return "missing asset";
+  if (["paragraph", "list", "header", "caption", "footnote", "note_or_legend"].includes(lb.role) && c.startsWith("![") && c.includes("assets/")) return "stale image tag";
+  if (lb.role === "table" && !c.includes("|") && !db.structured_kv && db.role !== "property_list") return "table missing pipes";
+  return null;
+}
+
+function isBlockNeedingReocr(lb, db) {
+  return Boolean(getBlockReocrReason(lb, db));
+}
+
+function getPendingReocrItems() {
+  if (!state.pageData?.layout) return [];
+  const body = (state.pageData.layout.blocks || [])
+    .filter(b => !META_ROLES.has(b.role))
+    .sort((a, b) => (a.reading_order ?? 9999) - (b.reading_order ?? 9999));
+  const decByShort = new Map((state.pageData.decoded?.blocks || []).map(b => [b.id.split(":").pop(), b]));
+  const items = [];
+  for (const lb of body) {
+    const db = decByShort.get(lb.id);
+    const reason = getBlockReocrReason(lb, db);
+    if (reason) items.push({ lb, db, reason });
+  }
+  return items;
+}
+
+function togglePendingReocrBanner() {
+  state.showPendingQueue = !state.showPendingQueue;
+  renderPendingReocrBanner();
+}
+
+function renderPendingReocrBanner() {
+  const el = document.getElementById("pendingReocrBanner");
+  const qBtn = document.getElementById("btnPendingQueue");
+  const items = getPendingReocrItems();
+  const activeQueued = (state.decodeQueue || []).length;
+  const totalBadge = items.length;
+  if (qBtn) {
+    qBtn.style.display = (totalBadge > 0 || activeQueued > 0) ? "inline-block" : "none";
+    qBtn.textContent = activeQueued > 0 ? `Queue (${totalBadge} / ${activeQueued} running)` : `Queue (${totalBadge})`;
+  }
+  if (!el) return;
+  if ((items.length === 0 && activeQueued === 0) || state.showPendingQueue === false) {
+    el.style.display = "none";
+    el.innerHTML = "";
+    return;
+  }
+  el.style.display = "block";
+  const chipsHtml = items.map(({ lb, reason }) => {
+    const ord = lb.reading_order != null ? `#${lb.reading_order} ` : "";
+    return `
+      <span style="display:inline-flex;align-items:center;gap:5px;background:#291d0a;border:1px solid #b45309;border-radius:5px;padding:3px 7px;color:#fef3c7;"
+            onmouseenter="highlightRationalizeIds(['${esc(lb.id)}'])" onmouseleave="highlightRationalizeIds([])">
+        <a href="#" onclick="event.preventDefault();selectOnlyBlock('${esc(lb.id)}')" style="color:#fde68a;font-weight:700;text-decoration:none;">${ord}${esc(lb.id)}</a>
+        <span style="color:#fdba74;font-size:10.5px;">(${esc(reason)})</span>
+        <button style="padding:1px 5px;font-size:10px;background:#451a03;border-color:#d97706;color:#fde68a;"
+                title="Skip re-OCR for this block and keep existing text"
+                onclick="dismissPendingReocr(['${esc(lb.id)}'])">&times; Skip</button>
+      </span>
+    `;
+  }).join("");
+
+  const cancelActiveBtn = activeQueued > 0
+    ? `<button style="padding:2px 8px;font-size:11px;background:#7f1d1d;border-color:#ef4444;color:#fecaca;" onclick="cancelPendingDecodeQueue()">Cancel ${activeQueued} Queued Job(s)</button>`
+    : "";
+
+  el.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
+      <span style="color:#fde68a;"><b>Pending Re-OCR Queue (${items.length} block${items.length === 1 ? "" : "s"}):</b> Click <b>&times; Skip</b> on any block whose text is already good.</span>
+      <div style="display:flex;gap:6px;align-items:center;">
+        ${cancelActiveBtn}
+        ${items.length > 0 ? `<button style="padding:2px 8px;font-size:11px;background:#374151;border-color:#6b7280;color:#f3f4f6;" onclick="dismissPendingReocr(null)">Dismiss All (${items.length})</button>` : ""}
+        ${items.length > 0 ? `<button class="primary" style="padding:2px 8px;font-size:11px;" onclick="enqueueDecode(null, true)">Decode (${items.length})</button>` : ""}
+        <button style="padding:2px 7px;font-size:10.5px;" onclick="togglePendingReocrBanner()">Hide</button>
+      </div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;">${chipsHtml || '<span style="color:#9ca3af;">No pending blocks on this page.</span>'}</div>
+  `;
+}
+
+function selectOnlyBlock(shortId) {
+  state.selectedIds = new Set([shortId]);
+  drawCanvas();
+  renderInspector();
+  renderBlockEditor(true);
+}
+
+function cancelPendingDecodeQueue() {
+  const n = (state.decodeQueue || []).length;
+  state.decodeQueue = [];
+  updateQueueBanner();
+  renderPendingReocrBanner();
+  document.getElementById("jobLatestLog").textContent = `Cancelled ${n} queued decode job(s).`;
+}
+
+async function dismissPendingReocr(blockIds) {
+  if (!state.bookId || !state.currentPage) return;
+  // Save any unsaved layout edits first so backend syncs exact role/bbox!
+  if (state.dirtyLayout) await saveLayoutEdits();
+  if (!state.pageData?.decoded) return;
+  try {
+    const res = await api(`/api/books/${state.bookId}/page/${state.currentPage}/clear-reocr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ block_ids: blockIds }),
+    });
+    state.pageData.decoded = res.decoded;
+    state.pageData.markdown = res.markdown;
+    renderRightPane();
+    updateDecodeChangedButton();
+    document.getElementById("jobLatestLog").textContent =
+      `Skipped re-OCR for ${res.cleared_count} block(s) on p-${state.currentPage} (existing text kept).`;
+  } catch (e) {
+    alert(`Could not dismiss pending re-OCR: ${e.message}`);
+  }
 }
 
 function updateDecodeChangedButton() {
   const btn = document.getElementById("btnDecodeChanged");
   if (!btn || !state.pageData?.layout) return;
-  const body = (state.pageData.layout.blocks || []).filter(b => !META_ROLES.has(b.role));
-  const decByShort = new Map((state.pageData.decoded?.blocks || []).map(b => [b.id.split(":").pop(), b]));
-  const changedCount = body.filter(lb => isBlockNeedingReocr(lb, decByShort.get(lb.id))).length;
+  const items = getPendingReocrItems();
+  const changedCount = items.length;
   btn.textContent = changedCount > 0 ? `Decode Changed (${changedCount})` : "Decode Changed";
   btn.disabled = changedCount === 0 && Boolean(state.pageData.decoded);
+  renderPendingReocrBanner();
 }
 
 function updateQueueBanner() {
@@ -2047,6 +2162,12 @@ function simpleMarkdownToHtml(md, bookId) {
       html += `<figure><img src="/api/books/${bookId}/assets/${imgM[2]}?t=${Date.now()}" alt="${esc(imgM[1])}"><figcaption style="font-size:11px;color:#9ca3af;">${esc(imgM[1])}</figcaption></figure>`;
       continue;
     }
+    // Preserve literal footnote markers (`* Note`, `** Note`, `*** Note`, `**** Note`, `***** Note`)
+    const fnStarM = ln.match(/^(\*{1,6})\s+(.+)$/);
+    if (fnStarM && (fnStarM[1].length >= 2 || /[.!?]$/.test(fnStarM[2]))) {
+      html += `<p style="margin:3px 0 5px 8px;color:#cbd5e1;"><span style="color:#fbbf24;font-weight:700;margin-right:5px;">${fnStarM[1]}</span>${inlineMd(fnStarM[2])}</p>`;
+      continue;
+    }
     // Preserve visual hierarchy for Markdown nested unordered (`- `, `  - `, `    - `) AND ordered (`1. `, `  a. `) lists (levels 1-3+)
     const listM = raw.match(/^(\s*)([-*•]|—|–)\s+(.+)$/);
     if (listM) {
@@ -2080,8 +2201,8 @@ function simpleMarkdownToHtml(md, bookId) {
 function esc(s) { return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
 function inlineMd(s) {
   const _run = (src) => esc(src)
-    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-    .replace(/\*(.+?)\*/g, "<em>$1</em>");
+    .replace(/(^|[^*])\*\*([^\s*](?:[^*]*?[^\s*])?)\*\*(?!\*)/g, "$1<strong>$2</strong>")
+    .replace(/(^|[^*])\*([^\s*](?:[^*]*?[^\s*])?)\*(?!\*)/g, "$1<em>$2</em>");
   return window.gygRenderInlineWithMath ? window.gygRenderInlineWithMath(s, _run) : _run(s);
 }
 
@@ -2100,10 +2221,47 @@ function renderRightPane() {
   if (pBadge) pBadge.style.display = isPolished ? "inline-block" : "none";
   if (revBtn) revBtn.style.display = isPolished ? "inline-block" : "none";
 
+  state.rawMdDirty = false;
   document.getElementById("mdRendered").innerHTML = simpleMarkdownToHtml(md, state.bookId);
   document.getElementById("mdRaw").value = md;
   renderRationalizeBanner();
   renderBlockEditor(false);
+}
+
+function syncUnsavedBlockDraftsToPreview() {
+  const dec = state.pageData?.decoded;
+  if (!dec || !Array.isArray(dec.blocks)) return;
+  const isCanonical = Boolean((dec.canonical_markdown || "").trim());
+  if (isCanonical || state.rawMdDirty) return;
+
+  const draftById = new Map();
+  let anyChanged = false;
+  const origById = new Map((dec.blocks || []).map(b => [b.id, b.content || ""]));
+  document.querySelectorAll("#blockEditorList textarea[data-id]").forEach(ta => {
+    draftById.set(ta.dataset.id, ta.value);
+    if ((origById.get(ta.dataset.id) ?? "") !== ta.value) anyChanged = true;
+  });
+  if (!anyChanged) return;
+
+  const parts = [];
+  const pno = dec.printed_page ?? dec.pdf_page ?? state.currentPage;
+  parts.push(`## Page ${pno} (PDF p-${state.currentPage})`);
+  if (Array.isArray(dec.running_headers) && dec.running_headers.length) {
+    parts.push(`> *${dec.running_headers.join(" | ")}*`);
+  }
+  const ordered = (dec.blocks || []).slice().sort((a, b) => (a.reading_order ?? 9999) - (b.reading_order ?? 9999));
+  for (const b of ordered) {
+    const c = (draftById.has(b.id) ? draftById.get(b.id) : (b.content || "")).trim();
+    if (!c) continue;
+    if (b.role === "header") parts.push(`### ${c.replace(/^#+\s*/, "")}`);
+    else if (b.role === "caption") parts.push(`*${c}*`);
+    else if (b.role === "footnote") parts.push(`> ${c}`);
+    else parts.push(c);
+  }
+  const previewMd = parts.join("\n\n");
+  const banner = `<div style="background:#1e293b;border:1px solid #38bdf8;border-radius:6px;padding:6px 10px;margin-bottom:10px;font-size:11.5px;color:#bae6fd;"><b>Unsaved Block Editor preview</b> &mdash; click <b>Save Edits</b> to persist changes to disk.</div>`;
+  document.getElementById("mdRendered").innerHTML = banner + simpleMarkdownToHtml(previewMd, state.bookId);
+  document.getElementById("mdRaw").value = previewMd;
 }
 
 function renderRationalizeBanner() {
@@ -2268,6 +2426,15 @@ function renderBlockEditor(preserveDrafts = false) {
   updateDecodeChangedButton();
 
   list.innerHTML = "";
+  if (Boolean((state.pageData?.decoded?.canonical_markdown || "").trim())) {
+    const lockBanner = document.createElement("div");
+    lockBanner.style.cssText = "background:#451a03;border:1px solid #d97706;border-radius:6px;padding:8px 10px;margin-bottom:10px;font-size:11.5px;color:#fde68a;display:flex;justify-content:space-between;align-items:center;gap:8px;";
+    lockBanner.innerHTML = `
+      <span><b>&#128274; Canonical Raw MD Lock Active:</b> <i>Rendered MD</i> &amp; <i>Raw MD</i> are locked to your manual Raw MD edit. Block edits here require <b>Patch</b> or <b>Reset</b> on Save.</span>
+      <button style="flex-shrink:0;padding:3px 8px;font-size:11px;background:#b45309;border-color:#f59e0b;color:#fff;" onclick="document.getElementById('btnResetCanonical').click()">Reset Canonical</button>
+    `;
+    list.appendChild(lockBanner);
+  }
   const layoutBlocks = state.pageData?.layout?.blocks || [];
   if (layoutBlocks.length === 0) {
     list.innerHTML = `<p style="color:var(--muted);">No layout blocks on this page yet. Use <b>+ New Box</b> to draw one.</p>`;
@@ -2578,12 +2745,19 @@ document.querySelectorAll(".filter-btn").forEach(btn => {
   };
 });
 
+document.getElementById("mdRaw")?.addEventListener("input", () => {
+  state.rawMdDirty = true;
+});
+
 document.querySelectorAll(".tab").forEach(t => {
   t.onclick = () => {
     document.querySelectorAll(".tab").forEach(x => x.classList.remove("sel"));
     document.querySelectorAll(".tab-body").forEach(x => x.classList.remove("sel"));
     t.classList.add("sel");
     document.getElementById("tab-" + t.dataset.tab).classList.add("sel");
+    if (t.dataset.tab === "rendered" || t.dataset.tab === "raw") {
+      syncUnsavedBlockDraftsToPreview();
+    }
   };
 });
 
@@ -2734,7 +2908,7 @@ document.getElementById("btnSaveAll").onclick = async () => {
       if ((origById[ta.dataset.id] ?? "") !== ta.value) anyBlockEdited = true;
     });
     const rawMdEl = document.getElementById("mdRaw");
-    const rawEdited = rawMdEl && rawMdEl.value !== (state.pageData.markdown || "");
+    const rawEdited = Boolean(state.rawMdDirty) && rawMdEl && rawMdEl.value !== (state.pageData.markdown || "");
     const hasCanonical = Boolean((state.pageData.decoded.canonical_markdown || "").trim());
 
     let canonicalAction = null;
@@ -2762,7 +2936,12 @@ document.getElementById("btnSaveAll").onclick = async () => {
     renderRightPane();
     const cp = res.canonical_patch;
     let extra = rawEdited ? " [Canonical Raw MD saved -> Search/Tables/Reader]" : "";
-    if (cp?.action === "patch") extra = ` [patched ${cp.patched_count ?? 0} block(s) into Canonical MD]`;
+    if (cp?.action === "patch") {
+      const missed = (cp.missed_ids || []).length;
+      extra = missed > 0
+        ? ` [patched ${cp.patched_count ?? 0} block(s); ⚠ ${missed} missed in Canonical MD — click Reset Canonical or edit Raw MD]`
+        : ` [patched ${cp.patched_count ?? 0} block(s) into Canonical MD]`;
+    }
     else if (cp?.action === "keep") extra = " [Canonical MD kept untouched]";
     else if (cp?.action === "reset") extra = " [Canonical MD rebuilt from blocks]";
     document.getElementById("jobLatestLog").textContent = `Saved p-${state.currentPage} (${reviewStatus})${extra}!`;
