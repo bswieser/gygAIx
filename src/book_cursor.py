@@ -1505,7 +1505,7 @@ class DivideAndConquerDecoder:
                 "- Preserve every dice range (e.g., 01-15, 1-6/1-6/3-18), symbol (*, **, —), and row verbatim.\n"
                 f"{indent_rule}"
                 "- CRITICAL: Every table row MUST have the exact same number of columns as the header. Leave blank cells empty (|  |) rather than shifting columns left.\n"
-                "- TABLE NOTES: If footnotes or notes (e.g. `* ...`, `NOTE: ...`) appear directly below the table, place them as clean Markdown lines AFTER the table (do NOT cram them into table cells).\n"
+                "- TABLE NOTES: Only include footnotes or notes if they are visibly printed inside this image crop (place them as clean Markdown lines after the table). NEVER emit a lone `*` or invent footnote markers below the table.\n"
                 "- Do NOT invent rows or change numbers. Output ONLY clean Markdown."
             )
             md = self._clean_ocr_response(
@@ -3270,8 +3270,13 @@ class BookCursor:
                     all_tables.append(
                         {
                             "id": blk["id"],
-                            "citation": blk["citation"],
-                            "breadcrumb": blk["breadcrumb"],
+                            "citation": blk.get("citation") or {
+                                "book_id": self.book_id,
+                                "pdf_page": pdoc.get("pdf_page"),
+                                "printed_page": pdoc.get("printed_page"),
+                                "running_headers": pdoc.get("running_headers") or [],
+                            },
+                            "breadcrumb": blk.get("breadcrumb") or pdoc.get("running_headers") or [],
                             "markdown": content,
                             "structured_table": blk.get("structured_table"),
                         }

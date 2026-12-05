@@ -267,6 +267,133 @@ def _try_convert_space_aligned_table(text: str) -> str | None:
     return None
 
 
+def _normalize_gfm_pipe_table(text: str) -> str | None:
+    """
+    Purely structural, content-agnostic GFM pipe-table normalizer:
+      1. Unfolds horizontal 2-up / 3-up repeated-header tables (e.g. `| A | B | A | B |` or
+         `| Dice | Score | Race | Dice | Score | Race |`) vertically into ONE canonical table,
+         dropping blank padding rows.
+      2. Deduplicates exact repeated header rows embedded mid-table (e.g. from stacked halves).
+      3. Collapses 100%-empty columns created when OCR splits a 2-line stacked column header
+         (e.g. `Dice` over `Score` -> `| Dice | Score |` with a blank leading or trailing col).
+    Returns normalized Markdown if any structural fix was applied, else None.
+    """
+    raw_lines = (text or "").splitlines()
+    pipe_indices = [i for i, ln in enumerate(raw_lines) if ln.strip().startswith("|") and ln.strip().count("|") >= 2]
+    if len(pipe_indices) < 3:
+        return None
+    # Only handle a single contiguous pipe table block cleanly
+    first_i, last_i = pipe_indices[0], pipe_indices[-1]
+    table_lines = [raw_lines[i].strip() for i in range(first_i, last_i + 1) if raw_lines[i].strip().startswith("|")]
+    if len(table_lines) < 3:
+        return None
+
+    def _split_row(ln: str) -> list[str]:
+        s = ln.strip()
+        if s.startswith("|"):
+            s = s[1:]
+        if s.endswith("|"):
+            s = s[:-1]
+        return [c.strip() for c in s.split("|")]
+
+    def _is_sep_row(cells: list[str]) -> bool:
+        return bool(cells) and all(bool(c) and all(ch in "-:" for ch in c) for c in cells)
+
+    hdr = _split_row(table_lines[0])
+    if len(hdr) < 2 or _is_sep_row(hdr):
+        return None
+    n_cols = len(hdr)
+
+    # Parse all non-separator data rows padded/trimmed to n_cols
+    rows: list[list[str]] = []
+    for ln in table_lines[1:]:
+        cells = _split_row(ln)
+        if _is_sep_row(cells):
+            continue
+        if len(cells) < n_cols:
+            cells = cells + [""] * (n_cols - len(cells))
+        elif len(cells) > n_cols:
+            cells = cells[:n_cols]
+        rows.append(cells)
+
+    if len(rows) < 2:
+        return None
+
+    changed = False
+
+    # 1. Unfold horizontal 2-up / 3-up repeated-header tables (`hdr == chunk * m`)
+    hdr_low = [c.lower() for c in hdr]
+    for m in (2, 3):
+        if n_cols >= 2 * m and n_cols % m == 0:
+            k = n_cols // m
+            if k >= 2:
+                chunk = hdr_low[:k]
+                if any(chunk) and all(hdr_low[p * k : (p + 1) * k] == chunk for p in range(1, m)):
+                    unfolded: list[list[str]] = []
+                    for p in range(m):
+                        for r in rows:
+                            part = r[p * k : (p + 1) * k]
+                            if any(c.strip() for c in part):
+                                unfolded.append(part)
+                    hdr = hdr[:k]
+                    rows = unfolded
+                    n_cols = k
+                    changed = True
+                    break
+
+    # 2. Remove exact repeated header rows embedded mid-table
+    hdr_norm = [c.strip().lower() for c in hdr]
+    deduped = [r for r in rows if [c.strip().lower() for c in r] != hdr_norm]
+    if len(deduped) != len(rows) and len(deduped) >= 2:
+        rows = deduped
+        changed = True
+
+    # 3. Collapse 100%-empty columns produced by split 2-line stacked headers
+    if len(rows) >= 2 and n_cols >= 3:
+        # 3a. Empty non-trailing column `j` -> merge `hdr[j] + " " + hdr[j+1]` and drop col `j`
+        j = 0
+        while j < n_cols - 1 and n_cols >= 3:
+            if all(not r[j].strip() for r in rows) and hdr[j].strip() and hdr[j + 1].strip():
+                hdr[j + 1] = f"{hdr[j].strip()} {hdr[j + 1].strip()}"
+                del hdr[j]
+                rows = [r[:j] + r[j + 1 :] for r in rows]
+                n_cols -= 1
+                changed = True
+                continue
+            j += 1
+
+        # 3b. Empty trailing column `n_cols - 1` caused by split 2-word left header shifting rows left by 1
+        if (
+            n_cols >= 3
+            and all(not r[n_cols - 1].strip() for r in rows)
+            and hdr[0].strip()
+            and hdr[1].strip()
+            and " " not in hdr[0].strip()
+            and " " not in hdr[1].strip()
+            and len(hdr[0].strip()) <= 12
+            and len(hdr[1].strip()) <= 12
+            and sum(1 for r in rows if _DATA_ROW_FIRST_CELL_RE.match(r[0].strip())) / float(len(rows)) >= 0.70
+        ):
+            merged_h0 = f"{hdr[0].strip()} {hdr[1].strip()}"
+            hdr = [merged_h0] + hdr[2:]
+            rows = [r[:-1] for r in rows]
+            n_cols -= 1
+            changed = True
+
+    if not changed:
+        return None
+
+    prefix = raw_lines[:first_i]
+    suffix = raw_lines[last_i + 1 :]
+    rebuilt = (
+        prefix
+        + ["| " + " | ".join(hdr) + " |", "| " + " | ".join("---" for _ in range(n_cols)) + " |"]
+        + ["| " + " | ".join(r) + " |" for r in rows]
+        + suffix
+    )
+    return "\n".join(rebuilt).strip()
+
+
 def _try_merge_detached_table_header(prev_block: dict[str, Any], table_block: dict[str, Any]) -> bool:
     """
     Generic detached-header repair:
@@ -337,6 +464,24 @@ def normalize_decoded_block(blk: dict[str, Any]) -> bool:
     if not content or role in ("illustration", "map", "diagram", "running_header", "page_number", "noise"):
         return False
 
+    # 0. Strip orphan punctuation/marker-only trailing lines (e.g. lone `\n\n*` hallucinated by VLM after a table)
+    cleaned_orphan = False
+    if role == "table" and "|" in content:
+        raw_lines = content.splitlines()
+        while raw_lines and re.match(r"^\s*[\*•\-—–]+\s*$", raw_lines[-1]):
+            raw_lines.pop()
+            cleaned_orphan = True
+        if cleaned_orphan:
+            content = "\n".join(raw_lines).rstrip()
+            blk["content"] = content
+
+        # 0b. Normalize existing GFM pipe tables (unfold 2-up repeated headers, dedupe mid-table headers, collapse empty stacked-header cols)
+        norm_tbl = _normalize_gfm_pipe_table(content)
+        if norm_tbl and norm_tbl != content:
+            content = norm_tbl
+            blk["content"] = norm_tbl
+            cleaned_orphan = True
+
     # 1. Key-Value Property List (from misclassified `table` OR raw multi-line KV blocks)
     if role in ("table", "paragraph", "list"):
         pairs, _n_lines = _extract_kv_pairs(content)
@@ -401,7 +546,7 @@ def normalize_decoded_block(blk: dict[str, Any]) -> bool:
             blk.pop("structured_table", None)
             return True
 
-    return False
+    return cleaned_orphan
 
 
 def normalize_decoded_page_blocks(blocks: list[dict[str, Any]]) -> int:

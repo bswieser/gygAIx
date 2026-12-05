@@ -1297,6 +1297,9 @@ def _block_role_content_mismatch(role: str, prev: Optional[dict[str, Any]]) -> b
     if role in ("paragraph", "list", "header", "caption", "footnote", "note_or_legend"):
         return content.startswith("![") and "assets/" in content
     if role == "table":
+        # Normalized Name-Value `property_list` blocks (`structured_kv`) are intentionally non-pipe!
+        if prev.get("structured_kv") or prev.get("role") == "property_list":
+            return False
         return "|" not in content
     return False
 

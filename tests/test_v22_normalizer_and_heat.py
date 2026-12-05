@@ -133,6 +133,49 @@ class TestContentAgnosticBlockNormalizer(unittest.TestCase):
         self.assertIn("| 01-40 | 5th level, plate mail & shield |", b_range["content"])
         self.assertIn("| 96-00 | 7th level, heavy warhorse |", b_range["content"])
 
+        # 5. Trailing orphan `*` hallucinated by VLM after a pipe table is stripped cleanly!
+        b_star = {
+            "id": "p-181:b15",
+            "role": "table",
+            "content": "| Roll | Monster |\n| --- | --- |\n| 01-50 | Dragon* |\n\n*",
+        }
+        self.assertTrue(normalize_decoded_block(b_star))
+        self.assertTrue(b_star["content"].endswith("| 01-50 | Dragon* |"))
+
+        # 6. Horizontal 2-up repeated-header table + split stacked header -> 1 clean canonical table!
+        b_2up = {
+            "id": "p-18:b21",
+            "role": "table",
+            "content": (
+                "| Dice | Score | Origin | Dice | Score | Origin |\n"
+                "| --- | --- | --- | --- | --- | --- |\n"
+                "|  | 01-10 | alpha |  | 31-50 | delta |\n"
+                "|  | 11-20 | beta |  | 51-00 | epsilon |\n"
+                "|  | 21-30 | gamma |  |  |  |"
+            ),
+        }
+        self.assertTrue(normalize_decoded_block(b_2up))
+        self.assertTrue(b_2up["content"].startswith("| Dice Score | Origin |"))
+        self.assertIn("| 01-10 | alpha |", b_2up["content"])
+        self.assertIn("| 51-00 | epsilon |", b_2up["content"])
+        # Verify padding row dropped and all 5 real rows stacked cleanly (header + sep + 5 rows = 7 lines)
+        self.assertEqual(len(b_2up["content"].splitlines()), 7)
+
+        # 7. Trailing empty column from split left header (`| Dice | Score | Class | Range |` shifted left)
+        b_shift = {
+            "id": "p-18:b5",
+            "role": "table",
+            "content": (
+                "| Dice | Score | Role | Tier |\n"
+                "| --- | --- | --- | --- |\n"
+                "| 01-50 | scout | 1-4 |  |\n"
+                "| 51-00 | medic | 2-5 |  |"
+            ),
+        }
+        self.assertTrue(normalize_decoded_block(b_shift))
+        self.assertTrue(b_shift["content"].startswith("| Dice Score | Role | Tier |"))
+        self.assertIn("| 01-50 | scout | 1-4 |", b_shift["content"])
+
 
 class TestFactoid5W1HAndHeatRetriever(unittest.TestCase):
     def test_extract_factoid_5w1h_edges_from_properties_and_breadcrumbs(self):
