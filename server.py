@@ -74,6 +74,7 @@ from src.qa_agents import (
 from src.rationalizer import apply_rationalization_fixes, rationalize_page
 from src.rules_chat import PAGE_CHARS, run_rules_chat_turn
 from src.llm_pool import PRIORITY_INTERACTIVE, PoolOllamaAdapter, get_global_llm_pool
+from src.dot_renderer import extract_block_dot_source, modify_dot_source, render_dot_to_png_bytes
 from src.semantic_index import DEFAULT_EMBED_URL, Embedder768, RulesKnowledgeBase
 
 BOOKS_DIR = ROOT / "books"
@@ -85,6 +86,7 @@ GRAPH_2D_HTML = ROOT / "tools" / "graph_2d.html"
 GRAPH_3D_HTML = ROOT / "tools" / "graph_3d.html"
 CHAT_HTML = ROOT / "tools" / "chat.html"
 LATEX_JS = ROOT / "tools" / "latex_renderer.js"
+DOT_JS = ROOT / "tools" / "dot_renderer.js"
 KB_PATH = KNOWLEDGE_DIR / "dnd_rules.db"
 IFTTT_RULES_PATH = KNOWLEDGE_DIR / "ifttt_rules.json"
 DEFAULT_VLM_URL = "http://192.168.0.9:11434"
@@ -870,8 +872,12 @@ def api_modify_recreate_prompt(book_id: str, pnum: int, req: PromptModRequest):
     if not cli.is_reachable():
         raise HTTPException(status_code=503, detail=f"Ollama LLM not reachable at {req.ollama_url}")
     t0 = time.time()
+    is_dot_src = bool(re.search(r"\b(?:strict\s+)?(?:di)?graph\b[^{]*\{", base_prompt, re.I))
     with _VLM_DECODE_LOCK:
-        rewritten = modify_diffusion_prompt(base_prompt, mod, cli, model=req.model)
+        if is_dot_src:
+            rewritten = modify_dot_source(base_prompt, mod, cli, model=req.model)
+        else:
+            rewritten = modify_diffusion_prompt(base_prompt, mod, cli, model=req.model)
     elapsed = round(time.time() - t0, 2)
     JOBS.log(f"Modified diffusion prompt for p-{pnum}:{req.block_id or 'custom'} ({elapsed}s).")
     return {
@@ -888,6 +894,81 @@ def api_recreate_image(book_id: str, pnum: int, req: RecreateImageRequest):
     dirs = get_book_dirs(book_id)
     pid = f"p-{pnum}"
     blk = _find_decoded_block(book_id, pnum, req.block_id)
+    orig_asset_url = None
+    if blk and blk.get("asset_path"):
+        orig_asset_url = f"/api/books/{book_id}/assets/{Path(blk['asset_path']).name}"
+
+    # DOT / Graphviz Renderer Path: renders exact crisp diagram PNGs instead of diffusion hallucinations!
+    block_dot = extract_block_dot_source(blk) if blk else ""
+    req_backend = (req.backend or "").strip().lower()
+    use_dot = req_backend in ("dot", "graphviz")
+    if use_dot:
+        dot_src = (req.prompt or "").strip() or block_dot
+        if not dot_src:
+            raise HTTPException(status_code=400, detail="No DOT diagram source found for this block.")
+        if req.mode == "modified" and req.modification.strip() and dot_src == block_dot:
+            cli = OllamaClient(req.ollama_url, timeout_s=120)
+            if not cli.is_reachable():
+                raise HTTPException(status_code=503, detail=f"Ollama LLM not reachable at {req.ollama_url}")
+            with _VLM_DECODE_LOCK:
+                dot_src = modify_dot_source(dot_src, req.modification, cli, model=req.llm_model)
+        title_m = re.search(r"!\[([^\]]+)\]", str((blk or {}).get("content") or ""))
+        title = title_m.group(1).strip() if title_m else ""
+        t0 = time.time()
+        try:
+            png_bytes, meta = render_dot_to_png_bytes(
+                dot_src,
+                width=int(req.width or 768),
+                height=int(req.height or 540),
+                theme=(req.image_model or "parchment").strip() or "parchment",
+                title=title,
+            )
+        except Exception as e:
+            JOBS.log(f"DOT render failed ({pid}:{req.block_id}): {e}")
+            return {
+                "ok": False,
+                "error": str(e),
+                "hint": "Check the DOT syntax in the editor box above.",
+                "base_prompt": block_dot,
+                "prompt_used": dot_src,
+                "original_asset_url": orig_asset_url,
+            }
+        elapsed = round(time.time() - t0, 2)
+        short_id = (req.block_id or "custom").split(":")[-1]
+        ts = int(time.time())
+        fname = f"{pid}_{short_id}_{ts}.png"
+        out_path = dirs["recreations"] / fname
+        out_path.write_bytes(png_bytes)
+        (dirs["recreations"] / f"{pid}_{short_id}_{ts}.json").write_text(
+            json.dumps(
+                {
+                    "book_id": book_id,
+                    "page_id": pid,
+                    "block_id": req.block_id,
+                    "mode": req.mode,
+                    "modification": req.modification,
+                    "base_prompt": block_dot,
+                    "prompt_used": dot_src,
+                    "meta": meta,
+                    "elapsed_s": elapsed,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        JOBS.log(f"Rendered DOT diagram {pid}:{short_id} via {meta.get('engine')} ({meta.get('theme')}) in {elapsed}s -> {fname}")
+        return {
+            "ok": True,
+            "image_url": f"/api/books/{book_id}/recreations/{fname}",
+            "filename": fname,
+            "original_asset_url": orig_asset_url,
+            "base_prompt": block_dot,
+            "prompt_used": dot_src,
+            "meta": meta,
+            "elapsed_s": elapsed,
+        }
+
     base_prompt = extract_block_diffusion_prompt(blk) if blk else ""
     final_prompt = (req.prompt or "").strip() or base_prompt
     if not final_prompt:
@@ -900,10 +981,6 @@ def api_recreate_image(book_id: str, pnum: int, req: RecreateImageRequest):
             raise HTTPException(status_code=503, detail=f"Ollama LLM not reachable at {req.ollama_url}")
         with _VLM_DECODE_LOCK:
             final_prompt = modify_diffusion_prompt(base_prompt, req.modification, cli, model=req.llm_model)
-
-    orig_asset_url = None
-    if blk and blk.get("asset_path"):
-        orig_asset_url = f"/api/books/{book_id}/assets/{Path(blk['asset_path']).name}"
 
     t0 = time.time()
     try:
@@ -2691,6 +2768,13 @@ def serve_latex_renderer_js():
     if not LATEX_JS.exists():
         raise HTTPException(status_code=404, detail="latex_renderer.js not found")
     return FileResponse(LATEX_JS, media_type="application/javascript")
+
+
+@app.get("/tools/dot_renderer.js")
+def serve_dot_renderer_js():
+    if not DOT_JS.exists():
+        raise HTTPException(status_code=404, detail="dot_renderer.js not found")
+    return FileResponse(DOT_JS, media_type="application/javascript")
 
 
 @app.get("/api/pool/status")

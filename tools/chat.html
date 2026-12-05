@@ -6,7 +6,9 @@
   <title>gygAIx — Rules &amp; DM Chat</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/@viz-js/viz@3.8.0/lib/viz-standalone.js" crossorigin="anonymous"></script>
   <script src="/tools/latex_renderer.js"></script>
+  <script src="/tools/dot_renderer.js"></script>
   <style>
     :root {
       --bg: #0f131a;
@@ -458,7 +460,7 @@ function renderChatMarkdown(md, sources = []) {
 
   const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
   const out = [];
-  let inCode = false, codeBuf = [];
+  let inCode = false, codeBuf = [], codeLang = "";
   let inTable = false, tableRows = [];
   let listType = null;
 
@@ -483,8 +485,16 @@ function renderChatMarkdown(md, sources = []) {
     const t = raw.trim();
     if (t.startsWith("```")) {
       flushList(); flushTable();
-      if (!inCode) { inCode = true; codeBuf = []; }
-      else { out.push(`<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`); inCode = false; }
+      if (!inCode) { inCode = true; codeBuf = []; codeLang = t.slice(3).trim().toLowerCase(); }
+      else {
+        const rawCode = codeBuf.join("\n");
+        if ((codeLang === "dot" || codeLang === "graphviz") && window.gygRenderDotBlockHtml) {
+          out.push(window.gygRenderDotBlockHtml(rawCode));
+        } else {
+          out.push(`<pre><code>${esc(rawCode)}</code></pre>`);
+        }
+        inCode = false; codeLang = "";
+      }
       continue;
     }
     if (inCode) { codeBuf.push(raw); continue; }

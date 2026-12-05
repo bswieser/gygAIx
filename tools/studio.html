@@ -6,7 +6,9 @@
 <title>D&D Book Ingestion Studio</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/@viz-js/viz@3.8.0/lib/viz-standalone.js" crossorigin="anonymous"></script>
 <script src="/tools/latex_renderer.js"></script>
+<script src="/tools/dot_renderer.js"></script>
 <style>
   :root {
     --bg: #0b0f19;
@@ -550,15 +552,19 @@
         <div style="background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:8px 10px;display:grid;grid-template-columns:1fr 1fr;gap:7px;font-size:11px;">
           <label style="display:flex;flex-direction:column;gap:3px;">Backend
             <select id="recreateBackend" onchange="onRecreateBackendChange()">
+              <option value="dot">DOT / Graphviz Renderer (Exact Diagram)</option>
               <option value="a1111" selected>Draw Things / A1111 / Forge (/sdapi/v1/txt2img)</option>
               <option value="comfyui">ComfyUI (/prompt)</option>
               <option value="openai">OpenAI-Compatible (/v1/images/generations)</option>
               <option value="ollama">Ollama (/api/generate)</option>
             </select>
           </label>
-          <label style="display:flex;flex-direction:column;gap:3px;">Model (blank = active loaded)
-            <input type="text" id="recreateModel" value="" placeholder="blank = active Draw Things model" list="recreateModelHints">
+          <label style="display:flex;flex-direction:column;gap:3px;">Model / DOT Theme
+            <input type="text" id="recreateModel" value="" placeholder="blank = active model (or parchment / blueprint / classic_bw)" list="recreateModelHints">
             <datalist id="recreateModelHints">
+              <option value="parchment"></option>
+              <option value="blueprint"></option>
+              <option value="classic_bw"></option>
               <option value=""></option>
               <option value="flux_2_klein_4b_q8p.ckpt"></option>
               <option value="x/flux2-klein:latest"></option>
@@ -1996,7 +2002,13 @@ function simpleMarkdownToHtml(md, bookId) {
 
   const flushCode = () => {
     if (!inCode) return;
-    html += `<pre style="background:#070b14;border:1px solid #1f2937;border-radius:6px;padding:8px 10px;overflow-x:auto;font-family:Consolas,monospace;font-size:11px;color:#a5f3fc;margin:8px 0;"><code>${esc(codeLines.join("\n"))}</code></pre>`;
+    const rawCode = codeLines.join("\n");
+    const langLow = (codeLang || "").trim().toLowerCase();
+    if ((langLow === "dot" || langLow === "graphviz") && window.gygRenderDotBlockHtml) {
+      html += window.gygRenderDotBlockHtml(rawCode);
+    } else {
+      html += `<pre style="background:#070b14;border:1px solid #1f2937;border-radius:6px;padding:8px 10px;overflow-x:auto;font-family:Consolas,monospace;font-size:11px;color:#a5f3fc;margin:8px 0;"><code>${esc(rawCode)}</code></pre>`;
+    }
     inCode = false;
     codeLang = "";
     codeLines = [];
@@ -2918,7 +2930,17 @@ function onRecreateBackendChange() {
   const b = document.getElementById("recreateBackend").value;
   const urlEl = document.getElementById("recreateUrl");
   const modEl = document.getElementById("recreateModel");
-  if (b === "ollama") {
+  if (b === "dot") {
+    urlEl.value = "local://dot-renderer";
+    if (!["parchment", "blueprint", "classic_bw"].includes((modEl.value || "").trim().toLowerCase())) {
+      modEl.value = "parchment";
+    }
+    if (recreateState.dotSource) {
+      recreateState.basePrompt = recreateState.dotSource;
+      document.getElementById("recreatePromptBox").value = recreateState.dotSource;
+    }
+    return;
+  } else if (b === "ollama") {
     urlEl.value = "http://192.168.0.9:11434";
     modEl.value = "x/flux2-klein:latest";
   } else if (b === "openai") {
@@ -2931,7 +2953,20 @@ function onRecreateBackendChange() {
     urlEl.value = "http://192.168.0.9:8188";
     modEl.value = "flux1-schnell-fp8.safetensors";
   }
+  if (recreateState.diffusionBasePrompt) {
+    recreateState.basePrompt = recreateState.diffusionBasePrompt;
+    document.getElementById("recreatePromptBox").value = recreateState.diffusionBasePrompt;
+  }
   saveRecreatePrefs();
+}
+
+function extractClientDot(blk) {
+  if (!blk) return "";
+  if (blk.structured_visual?.dot_source) return String(blk.structured_visual.dot_source).trim();
+  const c = blk.content || "";
+  const m = c.match(/```(?:dot|graphviz)\s*\n([\s\S]*?)```/i);
+  if (m) return m[1].trim();
+  return "";
 }
 
 function extractClientPrompt(blk) {
@@ -2950,20 +2985,22 @@ async function openRecreateModal(shortId) {
   const decBlocks = state.pageData.decoded?.blocks || [];
   const blk = decBlocks.find(b => b.id === shortId || b.id.endsWith(`:${shortId}`));
   if (!blk) {
-    alert("Decode this artwork block first so it has a diffusion prompt.");
+    alert("Decode this artwork block first so it has a diffusion prompt or DOT source.");
     return;
   }
 
   recreateState.blockId = blk.id;
-  recreateState.basePrompt = extractClientPrompt(blk);
+  recreateState.dotSource = extractClientDot(blk);
+  recreateState.diffusionBasePrompt = extractClientPrompt(blk);
+  recreateState.basePrompt = recreateState.dotSource || recreateState.diffusionBasePrompt;
   recreateState.lastFilename = null;
 
-  document.getElementById("recreateBlockLbl").textContent = `(${blk.id})`;
+  document.getElementById("recreateBlockLbl").textContent = `(${blk.id}${recreateState.dotSource ? " · DOT Diagram" : ""})`;
   document.getElementById("recreatePromptBox").value = recreateState.basePrompt;
   document.getElementById("recreateStatus").innerHTML = "";
   document.getElementById("recreateApproveBar").style.display = "none";
   document.getElementById("recreateOutBox").innerHTML =
-    `<span style="color:var(--muted);">Click <b>Recreate Image</b> to generate a side-by-side preview.</span>`;
+    `<span style="color:var(--muted);">Click <b>Recreate Image</b> to ${recreateState.dotSource ? "render this DOT diagram cleanly to PNG" : "generate a side-by-side preview"}.</span>`;
 
   const origBox = document.getElementById("recreateOrigBox");
   const origAssetPath = blk.original_asset_path || blk.asset_path;
@@ -2976,6 +3013,15 @@ async function openRecreateModal(shortId) {
   renderRecreateVariantsStrip(blk);
 
   loadRecreatePrefs();
+  // Automatically route DOT / diagram blocks to the exact DOT Renderer instead of diffusion!
+  if (recreateState.dotSource) {
+    document.getElementById("recreateBackend").value = "dot";
+    document.getElementById("recreateUrl").value = "local://dot-renderer";
+    document.getElementById("recreateModel").value = "parchment";
+  } else if (document.getElementById("recreateBackend").value === "dot") {
+    document.getElementById("recreateBackend").value = "a1111";
+    onRecreateBackendChange();
+  }
   setRecreateMode("verbatim");
 
   if (!recreateState.presetsLoaded) {
